@@ -1,0 +1,13 @@
+:80 {
+	# API（FastAPI）：/api/v1/*
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	# 可选：前端 H5 静态构建产物（挂载到 /srv/web）；未提供时返回提示
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

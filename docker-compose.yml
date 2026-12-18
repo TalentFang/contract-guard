@@ -1,0 +1,90 @@
+# 单机 Docker Compose 部署：caddy（反代 + 静态站） + api + worker + postgres
+# 使用：cp .env.example .env && 修改 ADMIN_TOKEN / POSTGRES_PASSWORD，然后 docker compose up -d --build
+name: contract-guard
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-contract}:${POSTGRES_PASSWORD:-contract-change-me}@postgres:5432/${POSTGRES_DB:-contract_guard}
+  UPLOAD_DIR: /data/uploads
+  WORKER_INLINE: "false"
+  RETENTION_DAYS: ${RETENTION_DAYS:-7}
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me-admin-token}
+  ALLOW_MOCK_PAYMENT: ${ALLOW_MOCK_PAYMENT:-true}
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+  VLM_BASE_URL: ${VLM_BASE_URL:-}
+  VLM_API_KEY: ${VLM_API_KEY:-}
+  VLM_MODEL: ${VLM_MODEL:-qwen-vl-plus}
+  OCR_ENABLED: ${OCR_ENABLED:-true}
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+  MAX_PAGES: ${MAX_PAGES:-20}
+  WX_APPID: ${WX_APPID:-}
+  WX_SECRET: ${WX_SECRET:-}
+  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-contract}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-contract-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-contract_guard}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-contract} -d ${POSTGRES_DB:-contract_guard}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    build: .
+    restart: unless-stopped
+    environment: *app-env
+    volumes:
+      - uploads:/data/uploads
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment: *app-env
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # 前端 build 产物目录（可选）：把 contract-guard-web 的 build 结果放到 ./web-dist
+      - ./web-dist:/srv/web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  uploads:
+  caddy_data:
+  caddy_config:
