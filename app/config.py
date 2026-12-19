@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 60.0
     llm_max_input_chars: int = 18000
     llm_max_findings: int = 10
+    # opencode go 网关要求的会话路由头（x-opencode-session）；留空则进程内随机生成
+    llm_session_id: str = ""
 
     # 可选视觉模型（扫描件转录兜底）
     vlm_base_url: str = ""

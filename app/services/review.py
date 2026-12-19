@@ -13,6 +13,8 @@ import logging
 import re
 from typing import Any, Sequence
 
+import uuid
+
 import httpx
 
 from ..config import Settings
@@ -82,6 +84,14 @@ def _parse_json_content(content: str) -> list[dict[str, Any]] | None:
     return [item for item in risks if isinstance(item, dict)]
 
 
+_RANDOM_SESSION_ID = str(uuid.uuid4())
+
+
+def _random_session_id() -> str:
+    """进程内复用一个随机会话 ID，供 opencode go 网关路由。"""
+    return _RANDOM_SESSION_ID
+
+
 def _post_chat(
     url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float
 ) -> httpx.Response:
@@ -126,7 +136,9 @@ def review_with_llm(
             {"role": "user", "content": user_content},
         ],
     }
-    headers = {"Authorization": f"Bearer {settings.llm_api_key}"}
+    # opencode go 网关需要 x-opencode-session 路由头；配置为空时用进程内随机会话
+    session_id = settings.llm_session_id or _random_session_id()
+    headers = {"Authorization": f"Bearer {settings.llm_api_key}", "x-opencode-session": session_id}
 
     try:
         resp = _post_chat(url, headers, payload, settings.llm_timeout_seconds)
