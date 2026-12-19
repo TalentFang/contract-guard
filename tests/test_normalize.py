@@ -44,9 +44,12 @@ def test_verify_quote_rejects_hallucination_and_tiny_quote():
     block = "第二条 租赁期满后押金不予退还。"
     assert verify_quote("甲方可以单方面随时涨租50%", block) is None
     assert verify_quote("", block) is None
-    assert verify_quote("。", block) is None  # 归一化后长度 < 2 不匹配
-    assert verify_quote("押金", "") is None
-    assert verify_quote("押金不予退还", block) is not None
+    assert verify_quote("。", block) is None
+    # 归一化后不足 10 字（如「甲方」「押金不予退还」）一律拒绝
+    assert verify_quote("甲方", block) is None
+    assert verify_quote("押金不予退还", block) is None
+    assert verify_quote("押金不予退还", "") is None
+    assert verify_quote("租赁期满后押金不予退还", block) is not None
 
 
 def test_find_quote_span_and_extract_sentence():

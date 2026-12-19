@@ -19,12 +19,14 @@ class Settings(BaseSettings):
     upload_dir: Path = Path("./data/uploads")
     retention_days: int = 7
 
-    # 管理后台与支付
-    admin_token: str = "change-me-admin-token"
-    allow_mock_payment: bool = True
+    # 管理后台与支付（默认关闭模拟支付；ADMIN_TOKEN 留空时管理接口拒绝请求）
+    admin_token: str = ""
+    allow_mock_payment: bool = False
 
-    # 上传限制
+    # 上传限制（单文件、单任务总大小、单任务文件数、最大页数）
     max_upload_mb: int = 20
+    max_total_upload_mb: int = 60
+    max_upload_files: int = 20
     max_pages: int = 20
 
     # 文本大模型（OpenAI 兼容；无 key 时自动降级为规则-only 模式）
@@ -33,6 +35,7 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"
     llm_timeout_seconds: float = 60.0
     llm_max_input_chars: int = 18000
+    llm_max_findings: int = 10
 
     # 可选视觉模型（扫描件转录兜底）
     vlm_base_url: str = ""
@@ -50,15 +53,22 @@ class Settings(BaseSettings):
     worker_inline: bool = True
     cleanup_interval_seconds: int = 600
 
+    # 任务配额/并发保护（防匿名刷 OCR/LLM 成本）
+    anonymous_jobs_per_hour: int = 5
+    jobs_per_user_per_day: int = 30
+    max_active_jobs: int = 50
+    max_active_jobs_per_user: int = 4
+
     # 扩展配对
     pairing_code_ttl_seconds: int = 600
 
-    # 微信小程序登录（不配置时走 dev 回落：任意非空 code 换测试 token）
+    # 微信小程序登录：未配置 WX_APPID/WX_SECRET 时，仅显式开启 DEV_AUTH_ENABLED 才允许 dev 回落
     wx_appid: str = ""
     wx_secret: str = ""
+    dev_auth_enabled: bool = False
 
-    # CORS（浏览器扩展页面跨域访问 API 需要）
-    cors_origins: str = "*"
+    # CORS：默认只允许本地前端开发地址；chrome-extension/moz-extension 由正则单独放行
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     def ensure_dirs(self) -> None:
         self.upload_dir.mkdir(parents=True, exist_ok=True)

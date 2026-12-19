@@ -7,8 +7,10 @@ x-app-env: &app-env
   UPLOAD_DIR: /data/uploads
   WORKER_INLINE: "false"
   RETENTION_DAYS: ${RETENTION_DAYS:-7}
-  ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me-admin-token}
-  ALLOW_MOCK_PAYMENT: ${ALLOW_MOCK_PAYMENT:-true}
+  # 默认留空：未配置 ADMIN_TOKEN 时管理接口返回 503；生产请在 .env 设置随机长串
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+  # 默认关闭模拟支付；本地演示可在 .env 显式设为 true
+  ALLOW_MOCK_PAYMENT: ${ALLOW_MOCK_PAYMENT:-false}
   LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
@@ -17,10 +19,18 @@ x-app-env: &app-env
   VLM_MODEL: ${VLM_MODEL:-qwen-vl-plus}
   OCR_ENABLED: ${OCR_ENABLED:-true}
   MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+  MAX_TOTAL_UPLOAD_MB: ${MAX_TOTAL_UPLOAD_MB:-60}
+  MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-20}
   MAX_PAGES: ${MAX_PAGES:-20}
+  LLM_MAX_FINDINGS: ${LLM_MAX_FINDINGS:-10}
+  ANONYMOUS_JOBS_PER_HOUR: ${ANONYMOUS_JOBS_PER_HOUR:-5}
+  JOBS_PER_USER_PER_DAY: ${JOBS_PER_USER_PER_DAY:-30}
+  MAX_ACTIVE_JOBS: ${MAX_ACTIVE_JOBS:-50}
+  MAX_ACTIVE_JOBS_PER_USER: ${MAX_ACTIVE_JOBS_PER_USER:-4}
   WX_APPID: ${WX_APPID:-}
   WX_SECRET: ${WX_SECRET:-}
-  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+  DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-false}
+  CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
 
 services:
   postgres:

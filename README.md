@@ -52,13 +52,13 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 66 个用例，覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落、配对码、鉴权归属、CORS（Web 与 chrome-extension）、小程序逐张追加文件、worker 轮询、LLM 失败降级与引用失败重试一次。
+当前共 83 个用例，覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次。
 
 ## Docker Compose 部署（caddy + api + worker + postgres）
 
 ```bash
 cp .env.example .env
-# 修改 ADMIN_TOKEN、POSTGRES_PASSWORD
+# 修改 ADMIN_TOKEN、POSTGRES_PASSWORD（ADMIN_TOKEN 留空时管理接口拒绝请求）
 docker compose up -d --build
 curl http://127.0.0.1:8000/api/v1/health
 ```
@@ -68,29 +68,34 @@ curl http://127.0.0.1:8000/api/v1/health
 - `worker`：`python -m app.worker` 轮询任务表。
 - `caddy`：监听 `${HTTP_PORT:-80}`，`/api/*` 反代到 `api:8000`；如把 H5 构建产物放到 `./web-dist`，同时托管静态站（`try_files` 回退 `index.html`）。
 - 上传文件在共享卷 `uploads`（`/data/uploads`），API 与 worker 均可访问。
-- 无真实支付/小程序审核依赖，`ALLOW_MOCK_PAYMENT=true` 时可走模拟解锁闭环；上线前改为 `false`。
+- `ALLOW_MOCK_PAYMENT` 默认 `false`；本地演示需在 `.env` 显式改为 `true` 才能使用 `/mock-pay` 与 `MOCK-PAY` 等演示码。
+- `DEV_AUTH_ENABLED` 默认 `false`；未配置 `WX_APPID/WX_SECRET` 时默认拒绝微信登录（503）。
+- `CORS_ORIGINS` 默认只允许本地前端地址；配置为 `*` 不会放开跨域，浏览器扩展来源由内置正则单独放行。
+- `ADMIN_TOKEN` 默认留空，此时管理接口返回 503；生产务必设置随机长串（如 `openssl rand -hex 24`）。
 
 ## 主要接口（base: `/api/v1`）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 健康检查 `{ok:true}` |
-| POST | `/auth/pair-code` | 浏览器扩展生成一次性配对码（可带 Bearer 沿用同用户） |
-| POST | `/auth/pair` | 扩展用配对码换 Bearer token |
-| POST | `/auth/wx-login` | 小程序登录 `{code}`；未配置 `WX_APPID/WX_SECRET` 时走 dev 回落（同 code 同测试用户） |
-| POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，免解析联调）；可选 `scenario` |
-| POST | `/jobs`（带 `formData job_id`） | **小程序逐张上传**：第 1 张不带 `job_id`，第 2 张起带 `job_id` + `file`，合并进同一任务并重新处理（清除旧报告）；追加时不可再传 `text_payload` |
+| POST | `/auth/pair-code` | 生成一次性配对码：匿名首次返回 `{code, expires_at, token, user_id}`；已带 Bearer 时沿用同用户、返回 `{code, expires_at, user_id}`（不再下发新 token） |
+| POST | `/auth/pair` | 扩展用配对码换 Bearer token，返回 `{token, user_id}`（与 web token 同用户，共享该用户任务权限） |
+| POST | `/auth/wx-login` | 小程序登录 `{code}`；未配置 `WX_APPID/WX_SECRET` 时仅 `DEV_AUTH_ENABLED=true` 才走 dev 回落，否则 503 |
+| POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，免解析联调）；可选 `scenario`；受限流/配额与文件大小/数量上限 |
+| POST | `/jobs`（带 `formData job_id`） | **小程序逐张上传**：第 1 张不带 `job_id`，第 2 张起带 `job_id` + `file`，合并进同一任务并重新处理（清除旧报告）；追加时不可再传 `text_payload`；仅文件类任务、处理中（parsing/reviewing）返回 409、随机唯一文件名、累计文件数与总大小受限 |
 | GET | `/jobs/{id}` | 任务状态与报告；未解锁时仅返回 1 条完整风险（优先高风险），其余 `locked:true` 且 `quote/reason/fix` 为空 |
-| POST | `/jobs/{id}/redeem` | 兑换码解锁 `{code}`；`ALLOW_MOCK_PAYMENT=true` 时接受 `MOCK-PAY`/`MOCK-UNLOCK`/`CG-MOCK`/`MOCK-XXXX` 演示码 |
+| POST | `/jobs/{id}/redeem` | 兑换码解锁 `{code}`；仅 `ALLOW_MOCK_PAYMENT=true` 时接受精确的 `MOCK-PAY`/`MOCK-UNLOCK`/`CG-MOCK` 演示码；真实兑换码原子占用防并发双花 |
 | POST | `/jobs/{id}/mock-pay` | 模拟支付解锁（仅 `ALLOW_MOCK_PAYMENT=true`） |
 | DELETE | `/jobs/{id}` | 一键删除任务：数据库记录 + 报告/权益/兑换码关联 + 上传文件 |
 | GET | `/jobs/{id}/export?format=md` | 导出 Markdown（遵守锁定规则，未解锁不泄露锁定原文） |
-| POST | `/events` | 轻量埋点（可选 UTM） |
-| POST | `/admin/redeem-codes` | 管理端批量生成兑换码，需要请求头 `X-Admin-Token`，body `{count, note, expires_days?}` |
+| POST | `/events` | 轻量埋点（可选 UTM）；props 限 10 个键、值仅基础类型、单值字符串 ≤200 字符、序列化 ≤1024 字节 |
+| POST | `/admin/redeem-codes` | 管理端批量生成兑换码（`CG-` + 8 位十六进制），需要 `X-Admin-Token`；`ADMIN_TOKEN` 未配置返回 503，口令错误 401 |
 
-鉴权：`Authorization: Bearer <token>`（扩展配对、小程序登录、`/jobs` 请求均可携带）。token 只存摘要；任务归属按用户隔离（无 token 时可凭 task id 访问，与前端扩展 mock 约定一致）。
+鉴权：`Authorization: Bearer <token>`（扩展配对、小程序登录、`/jobs` 请求均可携带）。token 只存摘要；统一归属校验 `_authorize_job`：有主的任务（`user_id` 非空）必须带有效 token 且为本人，匿名/无效 token 返回 403（无效 token 401）；仅匿名创建的任务（`user_id` 为空）可凭不可猜测的 `job_id` 访问。GET/导出/删除/兑换/模拟支付/追加均执行同样校验。
 
-任务状态：`queued → parsing → reviewing → done | failed`；任务完成/失败后清空 `job.payload`，日志不打印合同原文；`expires_at = 完成时间 + RETENTION_DAYS(7 天)`，过期接口视为 404，后台线程/worker 定时清理数据库记录与上传文件。
+任务状态：`queued → parsing → reviewing → done | failed`；创建即设置 `expires_at = 创建时间 + RETENTION_DAYS(7 天)`，完成/失败时刷新，避免卡住任务永不清理；任务完成/失败后清空 `job.payload`，日志不打印合同原文；过期接口视为 404，后台线程/worker 定时清理数据库记录与上传文件。
+
+配额与并发：匿名创建按 IP 摘要限流（`ANONYMOUS_JOBS_PER_HOUR`，默认 5/小时）；登录用户日创建上限 `JOBS_PER_USER_PER_DAY`（30）；全局活跃任务上限 `MAX_ACTIVE_JOBS`（50）、用户活跃任务上限 `MAX_ACTIVE_JOBS_PER_USER`（4），超限返回 429。追加上传使用 `Job.revision` 版本号条件更新 + worker 抢占校验，防止并发旧结果覆盖新文件。
 
 ### 小程序示例（逐张上传）
 
@@ -105,7 +110,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/jobs \
   -H "Authorization: Bearer <wx-token>" -F "job_id=<job_id>" -F "file=@page2.jpg"
 ```
 
-CORS：默认 `CORS_ORIGINS=*`；配置白名单时，`chrome-extension://<id>` / `moz-extension://<id>` 来源由内置正则单独放行（预检允许 `Authorization`）。
+CORS：默认 `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173`；显式白名单生效，`*` 不会被放开；`chrome-extension://<id>` / `moz-extension://<id>` 来源由内置正则单独放行（预检允许 `Authorization`）。
 
 ## 管理端生成兑换码
 
@@ -113,7 +118,7 @@ CORS：默认 `CORS_ORIGINS=*`；配置白名单时，`chrome-extension://<id>` 
 curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"count":10,"note":"首轮内测","expires_days":30}'
-# → {"codes":["CG-A1B2C3", ...]}；用户在小程序/H5 报告页输入兑换码即可解锁
+# → {"codes":["CG-A1B2C3D4", ...]}；用户在小程序/H5 报告页输入兑换码即可解锁
 ```
 
 兑换码单次有效（绑定首个使用的 job；同一 job 可幂等重复兑换），过期/被其他任务使用返回 400，不存在返回 404。
@@ -152,8 +157,8 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 ## 已知限制与后续（W4 方向）
 
 - 规则库当前 32 条（租房/劳动/保险/培训贷/健身预付/通用），W4 需扩充到 60–80 条并建立召回评测集。
-- 真实微信小程序登录需要 `WX_APPID`、`WX_SECRET`；当前未配置时使用 dev 回落（仅测试/内测）。
-- 真实支付未接入：当前用兑换码 / `MOCK-PAY` / `/mock-pay` 闭环；`ALLOW_MOCK_PAYMENT` 上线前务必关闭。
+- 真实微信小程序登录需要 `WX_APPID`、`WX_SECRET`；未配置时默认拒绝（503），仅显式开启 `DEV_AUTH_ENABLED=true` 的本地/测试环境走 dev 回落。
+- 真实支付未接入：当前用兑换码 / 条件开启的 `MOCK-PAY` / `/mock-pay` 闭环；`ALLOW_MOCK_PAYMENT` 默认关闭。
 - VLM 兜底仅实现了图片转录调用路径，尚未用真实 key 做端到端质量验证；无 `VLM_API_KEY` 时共用 `LLM_*` 配置。
 - 模型调用未做结果缓存与并发限流；单份成本目标（≤¥0.5/份、<90 秒）需在有 DeepSeek key 后按真实合同样本压测。
 - SQLite 用于本地/测试；生产请用 Docker Compose 的 PostgreSQL（`postgresql+psycopg://...`）。

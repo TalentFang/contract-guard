@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,7 +17,8 @@ import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import select
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import db
@@ -51,6 +53,17 @@ WX_CODE2SESSION_URL = "https://api.weixin.qq.com/sns/jscode2session"
 LEVEL_TITLES = {"high": "高风险", "medium": "中风险", "low": "低风险"}
 # 模拟支付模式下可直接使用的演示兑换码（真实兑换码仍由管理端生成）
 MOCK_REDEEM_CODES = {"MOCK-PAY", "MOCK-UNLOCK", "CG-MOCK"}
+ACTIVE_JOB_STATUSES = ("queued", "parsing", "reviewing")
+# 匿名创建限流用内存计数（key 为 IP 摘要，不保存原始 IP）
+_ANON_LOCK = threading.Lock()
+_ANON_HITS: dict[str, list[float]] = {}
+
+
+def _authorize_job(job: Job, user: User | None) -> None:
+    """统一归属校验：有主任务必须登录且为本人；匿名任务凭不可猜 job_id 访问。"""
+    if job.user_id:
+        if user is None or user.id != job.user_id:
+            raise HTTPException(403, "无权访问该任务")
 
 
 # ───────────────────────── 启动/关闭 ─────────────────────────
@@ -87,7 +100,12 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title=settings.app_name, version=settings.version, lifespan=lifespan)
 
-    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
+    # 仅使用显式配置的来源白名单；为空或 "*" 时不放开任意站点
+    origins = [
+        o.strip()
+        for o in settings.cors_origins.split(",")
+        if o.strip() and o.strip() != "*"
+    ]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
@@ -152,6 +170,58 @@ def _get_job(session: Session, job_id: str) -> Job:
     if job is None or (job.expires_at is not None and job.expires_at <= utcnow()):
         raise HTTPException(404, "任务不存在或已过期")
     return job
+
+
+def _reset_anonymous_limiter() -> None:
+    """清空匿名额度的内存计数（测试用）。"""
+    with _ANON_LOCK:
+        _ANON_HITS.clear()
+
+
+def _enforce_anonymous_rate(settings: Settings, request: Request) -> None:
+    """按 IP 摘要对匿名创建任务做小时级限流。"""
+    host = request.client.host if request.client else "unknown"
+    key = hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    with _ANON_LOCK:
+        hits = [t for t in _ANON_HITS.get(key, []) if t > now - 3600]
+        if len(hits) >= max(1, settings.anonymous_jobs_per_hour):
+            raise HTTPException(429, "匿名创建任务过于频繁，请登录或稍后再试")
+        hits.append(now)
+        _ANON_HITS[key] = hits
+
+
+def _enforce_job_quota(session: Session, settings: Settings, user: User | None) -> None:
+    """创建前检查全局/用户活跃任务上限与用户日创建配额。"""
+    active = session.scalar(
+        select(func.count(Job.id)).where(Job.status.in_(ACTIVE_JOB_STATUSES))
+    ) or 0
+    if active >= settings.max_active_jobs:
+        raise HTTPException(429, "系统当前任务较多，请稍后再试")
+    if user is None:
+        return
+    since = utcnow() - dt.timedelta(days=1)
+    created = session.scalar(
+        select(func.count(Job.id)).where(Job.user_id == user.id, Job.created_at >= since)
+    ) or 0
+    if created >= settings.jobs_per_user_per_day:
+        raise HTTPException(429, "今日创建任务次数已达上限，请明天再试")
+    user_active = session.scalar(
+        select(func.count(Job.id)).where(
+            Job.user_id == user.id, Job.status.in_(ACTIVE_JOB_STATUSES)
+        )
+    ) or 0
+    if user_active >= settings.max_active_jobs_per_user:
+        raise HTTPException(429, "您的待处理任务较多，请等待完成后再试")
+
+
+def _cleanup_paths(paths: list[Path]) -> None:
+    """删除已落盘但事务未成功的上传文件。"""
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _job_unlocked(session: Session, job_id: str) -> bool:
@@ -267,8 +337,15 @@ def _register_routes(app: FastAPI) -> None:
             session.add(user)
             session.flush()
             extra = {"token": _issue_token(session, user.id, kind="web"), "user_id": user.id}
+        else:
+            # 已登录用户沿用同一 user_id，不重复下发 web token
+            extra = {"user_id": user.id}
 
         code = secrets.token_hex(4).upper()
+        for _ in range(5):
+            if session.get(PairingCode, code) is None:
+                break
+            code = secrets.token_hex(4).upper()
         expires_at = utcnow() + dt.timedelta(seconds=settings.pairing_code_ttl_seconds)
         session.add(PairingCode(code=code, user_id=user.id, expires_at=expires_at))
         session.commit()
@@ -277,25 +354,43 @@ def _register_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/pair")
     def pair(body: PairRequest, session: Session = Depends(db.get_db)) -> dict:
         code = body.code.strip().upper()
-        row = session.get(PairingCode, code)
         now = utcnow()
+        # 直接条件更新原子占用：并发兑换同一个码只有一个成功，避免先读后写竞态
+        claimed = session.execute(
+            update(PairingCode)
+            .where(
+                PairingCode.code == code,
+                PairingCode.used_at.is_(None),
+                PairingCode.expires_at > now,
+            )
+            .values(used_at=now)
+        )
+        if claimed.rowcount == 1:
+            row = session.get(PairingCode, code)
+            if row is None:
+                session.rollback()
+                raise HTTPException(404, "配对码不存在")
+            token = _issue_token(session, row.user_id, kind="extension")
+            session.commit()
+            return {"token": token, "user_id": row.user_id}
+
+        # 未占用成功：回滚后读取真实状态给出明确错误
+        session.rollback()
+        row = session.get(PairingCode, code)
         if row is None:
             raise HTTPException(404, "配对码不存在")
         if row.used_at is not None:
             raise HTTPException(400, "配对码已使用，请在网页重新生成")
-        if row.expires_at <= now:
-            raise HTTPException(400, "配对码已过期，请在网页重新生成")
-        row.used_at = now
-        token = _issue_token(session, row.user_id, kind="extension")
-        session.commit()
-        return {"token": token, "user_id": row.user_id}
+        raise HTTPException(400, "配对码已过期，请在网页重新生成")
 
     # ── 微信小程序登录 ──
 
     def _wx_openid_for_code(code: str, settings: Settings) -> str:
         """用微信 code 换 openid；未配置 WX_APPID/WX_SECRET 时走 dev 回落。"""
         if not (settings.wx_appid and settings.wx_secret):
-            # dev 模式：同一 code 映射同一测试用户，方便本地联调
+            # 未配置微信密钥时默认拒绝，仅显式开启 DEV_AUTH_ENABLED 的本地环境允许回落
+            if not settings.dev_auth_enabled:
+                raise HTTPException(503, "微信登录未配置")
             return "dev:" + hashlib.sha256(code.encode("utf-8")).hexdigest()[:24]
         try:
             resp = httpx.get(
@@ -359,17 +454,71 @@ def _register_routes(app: FastAPI) -> None:
         if job_id and has_text:
             raise HTTPException(400, "追加文件时不能同时传 text_payload")
 
-        # 小程序逐张上传：带 job_id 时把新文件追加到同一任务并重新排队处理
-        if append_mode:
-            existing_job = _get_job(session, (job_id or "").strip())
-            if user is not None and existing_job.user_id and existing_job.user_id != user.id:
-                raise HTTPException(403, "无权修改该任务")
-            job = existing_job
-            existing_paths = [str(p) for p in _job_paths(job)]
+        # 先做输入与文件校验，避免配额/限流被非法请求消耗
+        parsed_payload: TextPayload | None = None
+        upload_data: list[tuple[str, str, bytes]] = []
+        total_size = 0
+        if has_text:
+            try:
+                payload_raw = json.loads(text_payload or "")
+            except ValueError as exc:
+                raise HTTPException(400, "text_payload 不是合法 JSON") from exc
+            try:
+                parsed_payload = TextPayload.model_validate(payload_raw)
+            except Exception as exc:
+                raise HTTPException(
+                    400, "text_payload 格式不正确，需要 {blocks:[{page_no,text}],filename}"
+                ) from exc
+            if not parsed_payload.blocks:
+                raise HTTPException(400, "text_payload 中没有文本内容")
+            if len(parsed_payload.blocks) > settings.max_pages:
+                raise HTTPException(400, f"合同页数超过上限（最多 {settings.max_pages} 页）")
         else:
+            per_file_limit = settings.max_upload_mb * 1024 * 1024
+            for up in uploads:
+                original = Path(up.filename or "upload.pdf").name
+                ext = Path(original).suffix.lower()
+                if ext not in PDF_EXTS | IMAGE_EXTS:
+                    raise HTTPException(400, "仅支持 PDF、JPG、PNG、WEBP 格式的文件")
+                data = await up.read()
+                if not data:
+                    raise HTTPException(400, "上传文件为空")
+                if len(data) > per_file_limit:
+                    raise HTTPException(400, f"单个文件不能超过 {settings.max_upload_mb} MB")
+                total_size += len(data)
+                upload_data.append((original, ext, data))
+            if len(upload_data) > settings.max_upload_files:
+                raise HTTPException(400, f"单次最多上传 {settings.max_upload_files} 个文件")
+
+        expected_revision = 0
+        if append_mode:
+            job = _get_job(session, (job_id or "").strip())
+            _authorize_job(job, user)
+            if job.source != "file":
+                raise HTTPException(400, "仅支持向已上传文件的任务追加文件")
+            if job.status in {"parsing", "reviewing"}:
+                raise HTTPException(409, "任务正在处理，请稍后再追加文件")
+            existing_paths = [str(p) for p in _job_paths(job)]
+            if len(existing_paths) + len(upload_data) > settings.max_upload_files:
+                raise HTTPException(400, f"单任务最多上传 {settings.max_upload_files} 个文件")
+            if (job.file_size or 0) + total_size > settings.max_total_upload_mb * 1024 * 1024:
+                raise HTTPException(
+                    400, f"单个任务文件总大小不能超过 {settings.max_total_upload_mb} MB"
+                )
+            expected_revision = job.revision
+        else:
+            if total_size > settings.max_total_upload_mb * 1024 * 1024:
+                raise HTTPException(
+                    400, f"单个任务文件总大小不能超过 {settings.max_total_upload_mb} MB"
+                )
+            if user is None:
+                _enforce_anonymous_rate(settings, request)
+            _enforce_job_quota(session, settings, user)
             job = Job(
                 user_id=user.id if user else "",
-                scenario=((scenario or "auto").strip() or "auto")[:20],
+                scenario=(((scenario or "auto").strip() or "auto")[:20]),
+                revision=0,
+                expires_at=utcnow() + dt.timedelta(days=settings.retention_days),
             )
             session.add(job)
             session.flush()
@@ -377,71 +526,77 @@ def _register_routes(app: FastAPI) -> None:
 
         saved_paths: list[Path] = []
         try:
-            if has_text:
-                try:
-                    payload_raw = json.loads(text_payload or "")
-                except ValueError as exc:
-                    raise HTTPException(400, "text_payload 不是合法 JSON") from exc
-                try:
-                    parsed = TextPayload.model_validate(payload_raw)
-                except Exception as exc:
-                    raise HTTPException(
-                        400, "text_payload 格式不正确，需要 {blocks:[{page_no,text}],filename}"
-                    ) from exc
-                if not parsed.blocks:
-                    raise HTTPException(400, "text_payload 中没有文本内容")
-                if len(parsed.blocks) > settings.max_pages:
-                    raise HTTPException(400, f"合同页数超过上限（最多 {settings.max_pages} 页）")
-                job.source = "text"
-                job.filename = (parsed.filename or "contract.txt")[:255]
-                job.payload = parsed.model_dump()
-            else:
+            # 先落盘为随机唯一文件名，并发追加不会互相覆盖
+            if upload_data:
                 settings.ensure_dirs()
-                total_size = 0
-                limit = settings.max_upload_mb * 1024 * 1024
-                offset = len(existing_paths)
-                for i, up in enumerate(uploads):
-                    original = Path(up.filename or "upload.pdf").name
-                    ext = Path(original).suffix.lower()
-                    if ext not in PDF_EXTS | IMAGE_EXTS:
-                        raise HTTPException(400, "仅支持 PDF、JPG、PNG、WEBP 格式的文件")
-                    data = await up.read()
-                    if not data:
-                        raise HTTPException(400, "上传文件为空")
-                    if len(data) > limit:
-                        raise HTTPException(400, f"单个文件不能超过 {settings.max_upload_mb} MB")
-                    total_size += len(data)
-                    dest = settings.upload_dir / f"{job.id}_{offset + i}{ext}"
-                    dest.write_bytes(data)
+                for _original, ext, data in upload_data:
+                    dest = settings.upload_dir / f"{job.id}_{secrets.token_hex(8)}{ext}"
+                    with dest.open("xb") as fh:
+                        fh.write(data)
                     saved_paths.append(dest)
+
+            if has_text:
+                job.source = "text"
+                job.filename = (
+                    (parsed_payload.filename if parsed_payload else None) or "contract.txt"
+                )[:255]
+                job.payload = parsed_payload.model_dump() if parsed_payload else None
+                session.commit()
+            elif append_mode:
+                # 条件更新：任务被并发处理或被其他追加改动时拒绝，防止旧结果覆盖新文件
+                updated = session.execute(
+                    update(Job)
+                    .where(
+                        Job.id == job.id,
+                        Job.revision == expected_revision,
+                        Job.status.notin_(("parsing", "reviewing")),
+                    )
+                    .values(
+                        source="file",
+                        file_path=json.dumps(
+                            existing_paths + [str(p) for p in saved_paths],
+                            ensure_ascii=False,
+                        ),
+                        file_size=(job.file_size or 0) + total_size,
+                        status="queued",
+                        stage="queued",
+                        progress=0,
+                        error=None,
+                        engine_mode=None,
+                        degrade_reason=None,
+                        started_at=None,
+                        finished_at=None,
+                        payload=None,
+                        revision=expected_revision + 1,
+                        expires_at=utcnow() + dt.timedelta(days=settings.retention_days),
+                    )
+                )
+                if updated.rowcount != 1:
+                    raise HTTPException(409, "任务状态已变化，请刷新后重试")
+                # 清掉旧报告，避免追加后短暂读到过期结果
+                session.execute(delete(Report).where(Report.job_id == job.id))
+                session.commit()
+            else:
                 job.source = "file"
-                job.file_path = json.dumps(existing_paths + [str(p) for p in saved_paths], ensure_ascii=False)
-                if not append_mode:
-                    job.filename = Path(uploads[0].filename or "upload").name[:255]
-                    job.mime = uploads[0].content_type or "application/octet-stream"
-                job.file_size = (job.file_size or 0) + total_size
-                if append_mode:
-                    # 追加后按合并后的全部文件重新解析；清掉旧报告避免读到过期结果
-                    old_report = session.scalar(select(Report).where(Report.job_id == job.id))
-                    if old_report is not None:
-                        session.delete(old_report)
-                    job.status = "queued"
-                    job.stage = "queued"
-                    job.progress = 0
-                    job.error = None
-                    job.engine_mode = None
-                    job.degrade_reason = None
-                    job.started_at = None
-                    job.finished_at = None
-            session.commit()
+                job.file_path = json.dumps(
+                    [str(p) for p in saved_paths], ensure_ascii=False
+                )
+                job.filename = (upload_data[0][0] if upload_data else "upload")[:255]
+                first_upload = uploads[0] if uploads else None
+                job.mime = (
+                    first_upload.content_type
+                    if first_upload is not None and first_upload.content_type
+                    else "application/octet-stream"
+                )
+                job.file_size = total_size
+                session.commit()
         except HTTPException:
-            # 保存到一半失败时清掉已写入的文件
-            for p in saved_paths:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
             session.rollback()
+            _cleanup_paths(saved_paths)
+            raise
+        except Exception:
+            session.rollback()
+            _cleanup_paths(saved_paths)
             raise
 
         if settings.worker_inline:
@@ -454,55 +609,70 @@ def _register_routes(app: FastAPI) -> None:
     def get_job(job_id: str, request: Request, session: Session = Depends(db.get_db)) -> dict:
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        if user is not None and job.user_id and job.user_id != user.id:
-            raise HTTPException(403, "无权查看该任务")
+        _authorize_job(job, user)
         return _serialize_job(session, job)
 
     # ── 兑换码解锁 ──
 
     @app.post("/api/v1/jobs/{job_id}/redeem")
-    def redeem_job(job_id: str, body: RedeemRequest, session: Session = Depends(db.get_db)) -> dict:
+    def redeem_job(
+        job_id: str,
+        body: RedeemRequest,
+        request: Request,
+        session: Session = Depends(db.get_db),
+    ) -> dict:
         settings = get_settings()
         job = _get_job(session, job_id)
+        user = _optional_user(request, session)
+        _authorize_job(job, user)
         if _job_unlocked(session, job.id):
             return {"unlocked": True}
         code = body.code.strip().upper()
-        # 演示/模拟支付兑换码：未接真实支付时用于本地与内测闭环解锁
-        if settings.allow_mock_payment and (
-            code in MOCK_REDEEM_CODES or re.match(r"^MOCK-[A-Z0-9]{4,}$", code)
-        ):
+        # 演示/模拟支付兑换码：仅在显式开启 ALLOW_MOCK_PAYMENT 的本地/测试环境可用
+        if settings.allow_mock_payment and code in MOCK_REDEEM_CODES:
             session.add(Entitlement(job_id=job.id, kind="mock_payment", code=code))
             session.commit()
             return {"unlocked": True}
-        row = session.get(RedeemCode, code)
         now = utcnow()
+        # 直接条件更新原子占用：UPDATE ... WHERE used_at IS NULL，查 rowcount 防并发双花
+        claimed = session.execute(
+            update(RedeemCode)
+            .where(
+                RedeemCode.code == code,
+                RedeemCode.used_at.is_(None),
+                or_(RedeemCode.expires_at.is_(None), RedeemCode.expires_at > now),
+            )
+            .values(used_at=now, used_by_job_id=job.id)
+        )
+        if claimed.rowcount == 1:
+            session.add(Entitlement(job_id=job.id, kind="redeem", code=code))
+            session.commit()
+            return {"unlocked": True}
+
+        # 未占用成功：回滚后读取真实状态，区分已用/同任务复用/过期/不存在
+        session.rollback()
+        row = session.get(RedeemCode, code)
         if row is None:
             raise HTTPException(404, "兑换码不存在")
-        if row.expires_at is not None and row.expires_at <= now:
-            raise HTTPException(400, "兑换码已过期")
-        if row.used_at is not None and row.used_by_job_id != job.id:
+        if row.used_at is not None:
+            if row.used_by_job_id == job.id and _job_unlocked(session, job.id):
+                return {"unlocked": True}
             raise HTTPException(400, "兑换码已被使用")
-        row.used_at = row.used_at or now
-        row.used_by_job_id = job.id
-        session.add(Entitlement(job_id=job.id, kind="redeem", code=row.code))
-        session.commit()
-        return {"unlocked": True}
+        raise HTTPException(400, "兑换码已过期")
 
     # ── 删除任务 ──
 
     @app.delete("/api/v1/jobs/{job_id}")
-    def delete_job(job_id: str, session: Session = Depends(db.get_db)) -> dict:
-        job = session.get(Job, job_id)
-        if job is None:
-            raise HTTPException(404, "任务不存在")
+    def delete_job(
+        job_id: str, request: Request, session: Session = Depends(db.get_db)
+    ) -> dict:
+        job = _get_job(session, job_id)
+        user = _optional_user(request, session)
+        _authorize_job(job, user)
         paths = _job_paths(job)
         session.delete(job)
         session.commit()
-        for p in paths:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _cleanup_paths(paths)
         return {"deleted": True}
 
     # ── 导出 Markdown（可选，遵守锁定规则） ──
@@ -518,8 +688,7 @@ def _register_routes(app: FastAPI) -> None:
             raise HTTPException(400, "目前仅支持导出 md 格式")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        if user is not None and job.user_id and job.user_id != user.id:
-            raise HTTPException(403, "无权查看该任务")
+        _authorize_job(job, user)
         if job.status != "done":
             raise HTTPException(409, "报告尚未生成完成")
         report = _build_report(session, job)
@@ -560,6 +729,8 @@ def _register_routes(app: FastAPI) -> None:
         session: Session = Depends(db.get_db),
     ) -> dict:
         settings = get_settings()
+        if not settings.admin_token:
+            raise HTTPException(503, "管理端未配置 ADMIN_TOKEN")
         if not x_admin_token or not secrets.compare_digest(x_admin_token, settings.admin_token):
             raise HTTPException(401, "管理口令不正确")
         expires_at = (
@@ -567,12 +738,25 @@ def _register_routes(app: FastAPI) -> None:
         )
         codes: list[str] = []
         for _ in range(body.count):
-            # 生成不与已有兑换码冲突的码（6 位 hex 冲突概率极低，仍兜底重试）
-            for _try in range(5):
-                code = "CG-" + secrets.token_hex(3).upper()
-                if session.get(RedeemCode, code) is None:
+            # 8 位 hex 码 + 唯一性检查 + 唯一约束重试兜底
+            created = False
+            for _try in range(10):
+                code = "CG-" + secrets.token_hex(4).upper()
+                if session.get(RedeemCode, code) is not None:
+                    continue
+                try:
+                    with session.begin_nested():
+                        session.add(
+                            RedeemCode(code=code, note=body.note, expires_at=expires_at)
+                        )
+                        session.flush()
+                    created = True
                     break
-            session.add(RedeemCode(code=code, note=body.note, expires_at=expires_at))
+                except IntegrityError:
+                    continue
+            if not created:
+                session.rollback()
+                raise HTTPException(500, "兑换码生成失败，请稍后重试")
             codes.append(code)
         session.commit()
         return {"codes": codes}
@@ -580,11 +764,15 @@ def _register_routes(app: FastAPI) -> None:
     # ── 模拟支付（演示解锁，MVP 无真实支付通道） ──
 
     @app.post("/api/v1/jobs/{job_id}/mock-pay")
-    def mock_pay(job_id: str, session: Session = Depends(db.get_db)) -> dict:
+    def mock_pay(
+        job_id: str, request: Request, session: Session = Depends(db.get_db)
+    ) -> dict:
         settings = get_settings()
         if not settings.allow_mock_payment:
             raise HTTPException(403, "未开启模拟支付")
         job = _get_job(session, job_id)
+        user = _optional_user(request, session)
+        _authorize_job(job, user)
         if not _job_unlocked(session, job.id):
             session.add(Entitlement(job_id=job.id, kind="mock_payment"))
             session.commit()

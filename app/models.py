@@ -77,6 +77,8 @@ class Job(Base):
 
     delete_token: Mapped[str] = mapped_column(String(64), default=new_delete_token)
     page_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 追加上传/重跑的版本号：条件更新防止并发覆盖旧结果
+    revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow, index=True)
     started_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)

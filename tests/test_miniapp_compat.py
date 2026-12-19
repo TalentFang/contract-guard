@@ -195,12 +195,16 @@ def test_append_upload_ownership_with_bearer_token(client, tmp_path, rental_payl
 
 
 def test_mock_redeem_codes_and_switch(client, settings_env, rental_payload):
-    for code in ["MOCK-PAY", "mock-unlock", "CG-MOCK", "MOCK-ABCD"]:
+    for code in ["MOCK-PAY", "mock-unlock", "CG-MOCK"]:
         job_id = _create_text_job(client, rental_payload)
         resp = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": code})
         assert resp.status_code == 200 and resp.json() == {"unlocked": True}, (code, resp.text)
         report = client.get(f"/api/v1/jobs/{job_id}").json()["report"]
         assert report["unlocked"] is True
+
+    # 只认精确演示码，任意 MOCK-XXXX 不再放行
+    job_id = _create_text_job(client, rental_payload)
+    assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-ABCD"}).status_code == 404
 
     # 关闭模拟支付后：MOCK 系列失效，/mock-pay 返回 403
     settings_env.allow_mock_payment = False

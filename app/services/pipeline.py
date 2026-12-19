@@ -11,10 +11,12 @@ import logging
 from pathlib import Path
 from typing import Any, Sequence
 
+from sqlalchemy import and_, or_, update
+
 from .. import db
 from ..config import Settings, get_settings
 from ..models import Job, Report, utcnow
-from ..normalize import normalize_level, normalize_text, verify_quote
+from ..normalize import MIN_QUOTE_CHARS, normalize_level, normalize_text, verify_quote
 from ..parse import PageText, ParseError, extract_pages
 from ..rules import Rule, detect_scenario, load_rules, match_rules, rules_by_id
 from ..schemas import TextPayload
@@ -130,16 +132,22 @@ def _verify_llm_findings(
     raw: list[dict[str, Any]],
     pages: Sequence[PageText],
     rules_map: dict[str, Rule],
+    max_findings: int = 10,
 ) -> list[dict[str, Any]]:
     """模型输出逐条做原文引用校验：quote 必须在某页原文中能匹配到，否则丢弃。
 
     页码优先用模型自报页码（存在才信）；不匹配则在全部页中找唯一匹配页。
+    额外限制：quote 归一化后至少 10 字、按 (quote, page) 去重、最多保留 max_findings 条。
     """
     page_text = {p.page_no: p.text for p in pages}
     all_pages = list(page_text.keys())
     out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    cap = max(1, int(max_findings))
 
     for item in raw:
+        if len(out) >= cap:
+            break
         if not isinstance(item, dict):
             continue
         quote_raw = str(item.get("quote") or "").strip()
@@ -156,6 +164,12 @@ def _verify_llm_findings(
             continue
 
         pno, quote = matched
+        dedupe_key = (normalize_text(quote), pno)
+        if dedupe_key in seen:
+            continue
+        if len(normalize_text(quote)) < MIN_QUOTE_CHARS:
+            continue
+        seen.add(dedupe_key)
         rule_id = str(item.get("rule_id") or "").strip()[:16]
         rule = rules_map.get(rule_id) if rule_id and rule_id != "LLM" else None
         # 匹配到规则库条目时以规则等级为准；否则用模型自报等级
@@ -212,7 +226,7 @@ def _run_llm_review(
     raw, degrade = review_with_llm(clauses, active_rules, scenario, settings)
     if raw is None:
         return None, degrade
-    verified = _verify_llm_findings(raw, pages, rules_map)
+    verified = _verify_llm_findings(raw, pages, rules_map, settings.llm_max_findings)
     bad = _invalid_llm_quotes(raw, pages)
     if bad:
         # 引用校验失败：要求模型逐字复制原文后重试一次；仍失败的条目丢弃
@@ -226,7 +240,7 @@ def _run_llm_review(
             clauses, active_rules, scenario, settings, feedback=feedback
         )
         if raw2 is not None:
-            verified = _verify_llm_findings(raw2, pages, rules_map)
+            verified = _verify_llm_findings(raw2, pages, rules_map, settings.llm_max_findings)
     return verified, None
 
 
@@ -278,113 +292,227 @@ def _finalize_findings(findings: list[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
-def _fail(session, job: Job, message: str) -> None:
-    """统一失败落库：记录用户可读错误、清理 payload、设置过期时间。"""
-    settings = get_settings()
-    job.status = "failed"
-    job.stage = "failed"
-    job.error = message
-    job.expires_at = utcnow() + dt.timedelta(days=settings.retention_days)
-    session.commit()
+def _fail(
+    session,
+    job_id: str,
+    revision: int,
+    message: str,
+    settings: Settings | None = None,
+) -> None:
+    """统一失败落库：记录用户可读错误，清空合同 payload，并刷新过期时间。"""
+    settings = settings or get_settings()
+    now = utcnow()
+    res = session.execute(
+        update(Job)
+        .where(Job.id == job_id, Job.revision == revision)
+        .values(
+            status="failed",
+            stage="failed",
+            error=message,
+            payload=None,
+            finished_at=now,
+            expires_at=now + dt.timedelta(days=settings.retention_days),
+        )
+    )
+    if res.rowcount:
+        session.commit()
+    else:
+        session.rollback()
 
 
-def process_job(job_id: str, settings: Settings | None = None) -> None:
-    """执行一个审查任务（失败不抛出，状态落库为 failed）。"""
+def process_job(
+    job_id: str,
+    settings: Settings | None = None,
+    expected_revision: int | None = None,
+) -> None:
+    """执行一个审查任务（失败不抛出，状态落库为 failed）。
+
+    并发保护：通过 revision 条件更新抢占/落库；追加导致的旧版本处理结果直接丢弃，
+    避免旧任务用缺新文件的报告覆盖新版本。
+    """
     settings = settings or get_settings()
     factory = db.get_session_factory()
+    rev: int | None = None
     with factory() as session:
         job = session.get(Job, job_id)
         if job is None:
             return
-        try:
-            # 1) 解析：得到带页码的文本块
-            job.status = "parsing"
-            job.stage = "parsing"
-            job.progress = 10
-            job.started_at = utcnow()
+        now = utcnow()
+
+        # 1) 抢占任务/版本：内联模式要求 queued，worker 模式已由 _claim_next 置为 parsing
+        if expected_revision is not None:
+            rev = expected_revision
+            res = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.revision == rev,
+                    Job.status == "parsing",
+                )
+                .values(
+                    stage="parsing",
+                    progress=10,
+                    started_at=job.started_at or now,
+                    error=None,
+                )
+            )
+            if res.rowcount != 1:
+                session.rollback()
+                return
             session.commit()
+        else:
+            if job.status != "queued":
+                return
+            rev = job.revision
+            res = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.revision == rev,
+                    Job.status == "queued",
+                )
+                .values(
+                    status="parsing",
+                    stage="parsing",
+                    progress=10,
+                    started_at=now,
+                    error=None,
+                )
+            )
+            if res.rowcount != 1:
+                session.rollback()
+                return
+            session.commit()
+
+        session.expire_all()
+        job = session.get(Job, job_id)
+        if job is None or job.revision != rev:
+            return
+
+        try:
+            # 2) 解析：得到带页码的文本块
             if job.source == "text":
                 pages = _pages_from_payload(job.payload, settings)
             else:
                 pages = _pages_from_files(job, settings)
-            job.page_count = len(pages)
-
-            # 2) 切分条款 + 场景识别 + 规则引擎匹配
-            job.status = "reviewing"
-            job.stage = "reviewing"
-            job.progress = 45
+            res = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.revision == rev,
+                    Job.status == "parsing",
+                )
+                .values(
+                    page_count=len(pages),
+                    status="reviewing",
+                    stage="reviewing",
+                    progress=45,
+                )
+            )
+            if res.rowcount != 1:
+                session.rollback()
+                return
             session.commit()
+
+            # 3) 切分条款 + 场景识别 + 规则引擎匹配
             clauses = split_clauses(pages)
             if not clauses:
                 raise ParseError("未从合同中切分出有效条款，请确认文件内容完整")
-            scenario = job.scenario if job.scenario and job.scenario != "auto" else detect_scenario(clauses)
-            job.scenario = scenario
+            scenario = (
+                job.scenario
+                if job.scenario and job.scenario != "auto"
+                else detect_scenario(clauses)
+            )
             rules = load_rules()
             hits = match_rules(clauses, scenario=scenario, rules=rules)
             rule_findings = [_finding_from_hit(h) for h in hits]
 
-            # 3) 模型补充审查（配置了 LLM 才调用；失败降级不阻断）
+            # 4) 模型补充审查（配置了 LLM 才调用；失败降级不阻断）
             llm_findings: list[dict[str, Any]] = []
+            engine_mode = "rule-only"
+            degrade_reason: str | None = "llm_not_configured"
             if llm_configured(settings):
                 active_rules = [r for r in rules if r.scenario in (scenario, "通用")]
-                llm_findings, degrade = _run_llm_review(
+                llm_result, degrade = _run_llm_review(
                     clauses, pages, active_rules, rules_by_id(rules), scenario, settings
                 )
-                if llm_findings is not None:
-                    job.engine_mode = "rule+llm"
-                    job.degrade_reason = None
+                if llm_result is not None:
+                    llm_findings = llm_result
+                    engine_mode = "rule+llm"
+                    degrade_reason = None
                 else:
-                    llm_findings = []
-                    job.engine_mode = "rule-only"
-                    job.degrade_reason = degrade
-            else:
-                job.engine_mode = "rule-only"
-                job.degrade_reason = "llm_not_configured"
+                    engine_mode = "rule-only"
+                    degrade_reason = degrade
 
-            # 4) 合并、排序、生成报告
+            # 5) 合并、排序、生成报告；最终落库前再次按 revision 条件更新防覆盖
             findings = _merge_findings(rule_findings, llm_findings)
             summary = _finalize_findings(findings)
-            existing = (
-                session.query(Report).filter(Report.job_id == job.id).one_or_none()
+            done_now = utcnow()
+            res = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.revision == rev,
+                    Job.status == "reviewing",
+                )
+                .values(
+                    payload=None,
+                    progress=100,
+                    status="done",
+                    stage="done",
+                    error=None,
+                    engine_mode=engine_mode,
+                    degrade_reason=degrade_reason,
+                    scenario=scenario,
+                    page_count=len(pages),
+                    started_at=job.started_at,
+                    finished_at=done_now,
+                    expires_at=done_now + dt.timedelta(days=settings.retention_days),
+                )
             )
+            if res.rowcount != 1:
+                session.rollback()
+                logger.info("job %s stale revision %s, skip save", job_id, rev)
+                return
+            existing = session.query(Report).filter(Report.job_id == job_id).one_or_none()
             if existing is None:
-                session.add(Report(job_id=job.id, findings=findings, summary=summary))
+                session.add(Report(job_id=job_id, findings=findings, summary=summary))
             else:
                 existing.findings = findings
                 existing.summary = summary
-
-            # 5) 完成：清空原文 payload，设置过期时间
-            job.payload = None
-            job.progress = 100
-            job.status = "done"
-            job.stage = "done"
-            job.error = None
-            job.finished_at = utcnow()
-            job.expires_at = utcnow() + dt.timedelta(days=settings.retention_days)
             session.commit()
             logger.info(
                 "job %s done: clauses=%s findings=%s engine=%s",
-                job_id, len(clauses), len(findings), job.engine_mode,
+                job_id, len(clauses), len(findings), engine_mode,
             )
         except ParseError as exc:
             session.rollback()
-            _fail(session, session.get(Job, job_id) or job, str(exc))
+            _fail(session, job_id, rev, str(exc), settings)
         except Exception:
             logger.exception("job %s failed", job_id)
             session.rollback()
-            _fail(session, session.get(Job, job_id) or job, "处理失败，请稍后重试")
+            _fail(session, job_id, rev, "处理失败，请稍后重试", settings)
 
 
 def cleanup_expired(settings: Settings | None = None) -> int:
-    """删除已过期任务及其上传文件，返回删除任务数。"""
+    """删除已过期任务及其上传文件，返回删除任务数。
+
+    兜底清理 expires_at 为空但创建时间已超过保留期的历史/漏网任务。
+    """
     settings = settings or get_settings()
     factory = db.get_session_factory()
     deleted = 0
     with factory() as session:
         now = utcnow()
+        cutoff = now - dt.timedelta(days=settings.retention_days)
         jobs = (
             session.query(Job)
-            .filter(Job.expires_at.isnot(None), Job.expires_at <= now)
+            .filter(
+                or_(
+                    and_(Job.expires_at.isnot(None), Job.expires_at <= now),
+                    and_(Job.expires_at.is_(None), Job.created_at <= cutoff),
+                )
+            )
             .all()
         )
         for job in jobs:

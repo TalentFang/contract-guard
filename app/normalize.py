@@ -11,6 +11,9 @@ import unicodedata
 
 _WS_RE = re.compile(r"\s+")
 
+# 模型生成的 quote 归一化后至少 10 个字符，避免「甲方」「合同」这类短串绕过引用校验
+MIN_QUOTE_CHARS = 10
+
 
 def normalize_with_map(text: str) -> tuple[str, list[int]]:
     """返回 (归一化文本, 每个归一化字符对应的原文下标)。"""
@@ -33,12 +36,12 @@ def normalize_text(text: str) -> str:
     return normalize_with_map(text)[0]
 
 
-def verify_quote(quote: str, block_text: str) -> str | None:
+def verify_quote(quote: str, block_text: str, min_chars: int = MIN_QUOTE_CHARS) -> str | None:
     """在 block_text 中匹配 quote；成功返回原文真实片段，失败返回 None。"""
     if not quote or not block_text:
         return None
     norm_quote = normalize_text(quote)
-    if len(norm_quote) < 2:
+    if len(norm_quote) < max(1, min_chars):
         return None
     norm_block, idx = normalize_with_map(block_text)
     pos = norm_block.find(norm_quote)

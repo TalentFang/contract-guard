@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class TextBlock(BaseModel):
@@ -33,8 +34,12 @@ class RedeemRequest(BaseModel):
     code: str = Field(min_length=1, max_length=32)
 
 
+MAX_EVENT_PROP_KEYS = 10
+MAX_EVENT_PROPS_BYTES = 1024
+
+
 class EventRequest(BaseModel):
-    """渠道/转化埋点（不存合同原文与 IP）。"""
+    """渠道/转化埋点（不存合同原文与 IP）；props 限制键数、值类型与体积。"""
 
     name: str = Field(min_length=1, max_length=40)
     utm_source: str | None = Field(default=None, max_length=80)
@@ -42,6 +47,23 @@ class EventRequest(BaseModel):
     utm_campaign: str | None = Field(default=None, max_length=120)
     job_id: str | None = Field(default=None, max_length=32)
     props: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("props")
+    @classmethod
+    def _limit_props(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > MAX_EVENT_PROP_KEYS:
+            raise ValueError(f"props 最多 {MAX_EVENT_PROP_KEYS} 个键")
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 40:
+                raise ValueError("props 键名必须是不超过 40 字符的字符串")
+            if isinstance(item, (dict, list, tuple, set)):
+                raise ValueError("props 值仅支持字符串、数字、布尔值或 null")
+            if isinstance(item, str) and len(item) > 200:
+                raise ValueError("props 字符串值不能超过 200 字符")
+        size = len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+        if size > MAX_EVENT_PROPS_BYTES:
+            raise ValueError(f"props 序列化后不能超过 {MAX_EVENT_PROPS_BYTES} 字节")
+        return value
 
 
 class AdminRedeemCodesRequest(BaseModel):

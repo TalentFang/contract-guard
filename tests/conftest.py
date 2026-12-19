@@ -18,6 +18,15 @@ def settings_env(tmp_path, monkeypatch):
     monkeypatch.setenv("CLEANUP_INTERVAL_SECONDS", "0")
     monkeypatch.setenv("OCR_ENABLED", "false")
     monkeypatch.setenv("RETENTION_DAYS", "7")
+    monkeypatch.setenv("DEV_AUTH_ENABLED", "true")
+    monkeypatch.setenv("ANONYMOUS_JOBS_PER_HOUR", "1000")
+    monkeypatch.setenv("JOBS_PER_USER_PER_DAY", "1000")
+    monkeypatch.setenv("MAX_ACTIVE_JOBS", "1000")
+    monkeypatch.setenv("MAX_ACTIVE_JOBS_PER_USER", "100")
+    monkeypatch.setenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,https://contract-guard.example.com",
+    )
 
     from app.config import get_settings
 
@@ -30,7 +39,11 @@ def settings_env(tmp_path, monkeypatch):
     db.configure(settings.database_url)
     db.init_db()
     settings.ensure_dirs()
+    from app.main import _reset_anonymous_limiter
+
+    _reset_anonymous_limiter()
     yield settings
+    _reset_anonymous_limiter()
     get_settings.cache_clear()
 
 
@@ -39,9 +52,9 @@ def client(settings_env):
     """TestClient（lifespan 启动；BackgroundTasks 同步执行）。"""
     from fastapi.testclient import TestClient
 
-    from app.main import app
+    from app.main import create_app
 
-    with TestClient(app) as c:
+    with TestClient(create_app()) as c:
         yield c
 
 

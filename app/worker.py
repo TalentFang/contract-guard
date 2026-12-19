@@ -20,37 +20,46 @@ from .services.pipeline import cleanup_expired, process_job
 logger = logging.getLogger("app.worker")
 
 
-def _claim_next(settings: Settings) -> str | None:
-    """原子领取一个排队中的任务：仅一个 worker 能把它从 queued 改为 parsing。"""
+def _claim_next(settings: Settings) -> tuple[str, int] | None:
+    """原子领取一个排队中的任务：仅一个 worker 能把它从 queued 改为 parsing。
+
+    同时带上 revision，避免领取后任务被追加更新时把旧版本结果写回。
+    """
     factory = db.get_session_factory()
     with factory() as session:
         candidate = (
-            session.query(Job.id)
+            session.query(Job.id, Job.revision)
             .filter(Job.status == "queued")
             .order_by(Job.created_at.asc())
             .limit(1)
-            .scalar()
+            .first()
         )
         if candidate is None:
             return None
+        job_id, revision = candidate
         claimed = session.execute(
             update(Job)
-            .where(Job.id == candidate, Job.status == "queued")
-            .values(status="parsing")
+            .where(
+                Job.id == job_id,
+                Job.status == "queued",
+                Job.revision == revision,
+            )
+            .values(status="parsing", stage="parsing", progress=10)
         )
         session.commit()
         if claimed.rowcount != 1:
             return None
-        return candidate
+        return job_id, revision
 
 
 def run_once(settings: Settings | None = None) -> bool:
     """处理一个排队任务；没有任务返回 False。"""
     settings = settings or get_settings()
-    job_id = _claim_next(settings)
-    if job_id is None:
+    claimed = _claim_next(settings)
+    if claimed is None:
         return False
-    process_job(job_id, settings)
+    job_id, revision = claimed
+    process_job(job_id, settings, expected_revision=revision)
     return True
 
 

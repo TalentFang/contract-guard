@@ -198,8 +198,15 @@ def test_auth_ownership_enforced(client, rental_payload):
         headers={"Authorization": f"Bearer {a['token']}"},
     )
     job_id = resp.json()["job_id"]
-    # 无 token 可凭 job_id 访问
-    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 200
+    # 有主任务：匿名不可读/导出/删除/兑换/模拟支付
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 403
+    assert client.get(f"/api/v1/jobs/{job_id}/export").status_code == 403
+    assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 403
+    assert (
+        client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"}).status_code
+        == 403
+    )
+    assert client.post(f"/api/v1/jobs/{job_id}/mock-pay").status_code == 403
     # 本人 token 可访问
     assert (
         client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {a['token']}"}).status_code
@@ -210,11 +217,32 @@ def test_auth_ownership_enforced(client, rental_payload):
         client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {b['token']}"}).status_code
         == 403
     )
-    # 无效 token 401
+    # 他人 token 删除/导出也被拒
+    assert (
+        client.delete(
+            f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {b['token']}"}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            f"/api/v1/jobs/{job_id}/export", headers={"Authorization": f"Bearer {b['token']}"}
+        ).status_code
+        == 403
+    )
+    # 无效 token 401（在任务仍存在时检查）
     assert (
         client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": "Bearer bad"}).status_code
         == 401
     )
+    # 本人可删除
+    assert (
+        client.delete(
+            f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {a['token']}"}
+        ).status_code
+        == 200
+    )
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
 
 
 def test_events_recorded(client):
