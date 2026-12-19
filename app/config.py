@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     max_total_upload_mb: int = 60
     max_upload_files: int = 20
     max_pages: int = 20
+    # text_payload 单块与单任务总字符数上限（防超大 JSON 占用内存/模型上下文）
+    max_block_chars: int = 50000
+    max_text_chars: int = 200000
 
     # 文本大模型（OpenAI 兼容；无 key 时自动降级为规则-only 模式）
     llm_base_url: str = "https://api.deepseek.com/v1"
@@ -69,6 +72,10 @@ class Settings(BaseSettings):
 
     # CORS：默认只允许本地前端开发地址；chrome-extension/moz-extension 由正则单独放行
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # 受信反向代理（逗号分隔 IP/CIDR/主机名）：只有来自这些地址的请求才解析 X-Forwarded-For
+    # 默认仅本机；Docker Compose 默认覆盖为 Docker 私网网段
+    trusted_proxies: str = "127.0.0.1,::1"
 
     def ensure_dirs(self) -> None:
         self.upload_dir.mkdir(parents=True, exist_ok=True)

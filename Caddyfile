@@ -1,6 +1,11 @@
 :80 {
 	# API（FastAPI）：/api/v1/*
 	handle /api/* {
+		# 单任务上传总上限 60MB，留出 multipart 开销，反代层限制请求体 70MB
+		request_body {
+			max_size 70MB
+		}
+		# Caddy 转发时会设置 X-Forwarded-For；API 只信任 TRUSTED_PROXIES 的来源
 		reverse_proxy api:8000
 	}
 

@@ -146,13 +146,20 @@ def test_pair_code_and_pair(client):
     missing = client.post("/api/v1/auth/pair", json={"code": "NOPE1234"})
     assert missing.status_code == 404
 
-    # 已带 web token 再生成配对码：不返回新 token，沿用同一用户
+    # 已带 web token 再生成配对码：返回本用户新的有效 token（兼容 Web 端二次点击），沿用同一用户
     pc2 = client.post(
         "/api/v1/auth/pair-code", headers={"Authorization": f"Bearer {body['token']}"}
     ).json()
-    assert "token" not in pc2
+    assert pc2["token"] and pc2["user_id"] == body["user_id"]
     paired2 = client.post("/api/v1/auth/pair", json={"code": pc2["code"]}).json()
     assert paired2["user_id"] == body["user_id"]
+    # 新旧 web token 均有效
+    for tok in (body["token"], pc2["token"]):
+        again_pc = client.post(
+            "/api/v1/auth/pair-code", headers={"Authorization": f"Bearer {tok}"}
+        )
+        assert again_pc.status_code == 200
+        assert again_pc.json()["user_id"] == body["user_id"]
 
 
 def test_pair_code_expires(client):

@@ -24,4 +24,5 @@ USER appuser
 EXPOSE 8000
 
 # 单进程即可：清理线程随 API 启动；任务由 worker 服务轮询数据库
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# --no-proxy-headers：真实客户端 IP 统一由应用按 TRUSTED_PROXIES 解析 X-Forwarded-For
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-proxy-headers"]

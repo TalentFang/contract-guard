@@ -52,7 +52,7 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 83 个用例，覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次。
+当前共 90 个用例，覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额。
 
 ## Docker Compose 部署（caddy + api + worker + postgres）
 
@@ -64,24 +64,26 @@ curl http://127.0.0.1:8000/api/v1/health
 ```
 
 - `postgres`：PostgreSQL 16（数据卷 `pgdata`）。
-- `api`：FastAPI（`WORKER_INLINE=false`，宿主机端口 `${API_PORT:-8000}`）。
+- `api`：FastAPI（`WORKER_INLINE=false`，仅绑定 `127.0.0.1:${API_PORT:-8000}` 供本机健康检查/调试；外网访问必须经 Caddy 反代，避免直连伪造客户端 IP）。
 - `worker`：`python -m app.worker` 轮询任务表。
-- `caddy`：监听 `${HTTP_PORT:-80}`，`/api/*` 反代到 `api:8000`；如把 H5 构建产物放到 `./web-dist`，同时托管静态站（`try_files` 回退 `index.html`）。
+- `caddy`：监听 `${HTTP_PORT:-80}`，`/api/*` 反代到 `api:8000`，并在反代层限制请求体 `70MB`（单任务上传总上限 60MB + multipart 开销）；如把 H5 构建产物放到 `./web-dist`，同时托管静态站（`try_files` 回退 `index.html`）。
 - 上传文件在共享卷 `uploads`（`/data/uploads`），API 与 worker 均可访问。
 - `ALLOW_MOCK_PAYMENT` 默认 `false`；本地演示需在 `.env` 显式改为 `true` 才能使用 `/mock-pay` 与 `MOCK-PAY` 等演示码。
 - `DEV_AUTH_ENABLED` 默认 `false`；未配置 `WX_APPID/WX_SECRET` 时默认拒绝微信登录（503）。
 - `CORS_ORIGINS` 默认只允许本地前端地址；配置为 `*` 不会放开跨域，浏览器扩展来源由内置正则单独放行。
 - `ADMIN_TOKEN` 默认留空，此时管理接口返回 503；生产务必设置随机长串（如 `openssl rand -hex 24`）。
+- 真实客户端 IP：API 默认关闭 uvicorn proxy headers，由应用按 `TRUSTED_PROXIES`（默认 `172.16.0.0/12,127.0.0.1,::1`）校验直连来源是否为受信反代；仅受信来源才从右到左解析 `X-Forwarded-For` 取真实客户端 IP，用于匿名限流。非受信直连忽略 XFF。
+- 数据库轻量迁移：启动时 `init_db` 会检查旧库 `jobs` 表，缺失 `revision` 列时自动执行 `ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`（幂等，兼容 api/worker 并发启动）。
 
 ## 主要接口（base: `/api/v1`）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 健康检查 `{ok:true}` |
-| POST | `/auth/pair-code` | 生成一次性配对码：匿名首次返回 `{code, expires_at, token, user_id}`；已带 Bearer 时沿用同用户、返回 `{code, expires_at, user_id}`（不再下发新 token） |
+| POST | `/auth/pair-code` | 生成一次性配对码：匿名首次返回 `{code, expires_at, token, user_id}`；已带 Bearer 时沿用同用户并返回新的有效 `token`（旧 token 继续有效），兼容 Web 端二次点击 |
 | POST | `/auth/pair` | 扩展用配对码换 Bearer token，返回 `{token, user_id}`（与 web token 同用户，共享该用户任务权限） |
 | POST | `/auth/wx-login` | 小程序登录 `{code}`；未配置 `WX_APPID/WX_SECRET` 时仅 `DEV_AUTH_ENABLED=true` 才走 dev 回落，否则 503 |
-| POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，免解析联调）；可选 `scenario`；受限流/配额与文件大小/数量上限 |
+| POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP，分块读取并实时校验单文件/累计大小）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，单块 ≤`MAX_BLOCK_CHARS`(50000) 且总量 ≤`MAX_TEXT_CHARS`(200000) 字符）；可选 `scenario`；受限流/配额与文件大小/数量上限 |
 | POST | `/jobs`（带 `formData job_id`） | **小程序逐张上传**：第 1 张不带 `job_id`，第 2 张起带 `job_id` + `file`，合并进同一任务并重新处理（清除旧报告）；追加时不可再传 `text_payload`；仅文件类任务、处理中（parsing/reviewing）返回 409、随机唯一文件名、累计文件数与总大小受限 |
 | GET | `/jobs/{id}` | 任务状态与报告；未解锁时仅返回 1 条完整风险（优先高风险），其余 `locked:true` 且 `quote/reason/fix` 为空 |
 | POST | `/jobs/{id}/redeem` | 兑换码解锁 `{code}`；仅 `ALLOW_MOCK_PAYMENT=true` 时接受精确的 `MOCK-PAY`/`MOCK-UNLOCK`/`CG-MOCK` 演示码；真实兑换码原子占用防并发双花 |
@@ -95,7 +97,7 @@ curl http://127.0.0.1:8000/api/v1/health
 
 任务状态：`queued → parsing → reviewing → done | failed`；创建即设置 `expires_at = 创建时间 + RETENTION_DAYS(7 天)`，完成/失败时刷新，避免卡住任务永不清理；任务完成/失败后清空 `job.payload`，日志不打印合同原文；过期接口视为 404，后台线程/worker 定时清理数据库记录与上传文件。
 
-配额与并发：匿名创建按 IP 摘要限流（`ANONYMOUS_JOBS_PER_HOUR`，默认 5/小时）；登录用户日创建上限 `JOBS_PER_USER_PER_DAY`（30）；全局活跃任务上限 `MAX_ACTIVE_JOBS`（50）、用户活跃任务上限 `MAX_ACTIVE_JOBS_PER_USER`（4），超限返回 429。追加上传使用 `Job.revision` 版本号条件更新 + worker 抢占校验，防止并发旧结果覆盖新文件。
+配额与并发：匿名创建按真实客户端 IP 摘要限流（`ANONYMOUS_JOBS_PER_HOUR`，默认 5/小时，过期计数键会自动清理）；登录用户日创建上限 `JOBS_PER_USER_PER_DAY`（30）；全局活跃任务上限 `MAX_ACTIVE_JOBS`（50）、用户活跃任务上限 `MAX_ACTIVE_JOBS_PER_USER`（4），超限返回 429；追加上传同样计入匿名限流与账户配额（活跃计数排除当前任务自身）。追加上传使用 `Job.revision` 版本号条件更新 + worker 抢占校验，防止并发旧结果覆盖新文件。
 
 ### 小程序示例（逐张上传）
 
@@ -162,5 +164,5 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 - VLM 兜底仅实现了图片转录调用路径，尚未用真实 key 做端到端质量验证；无 `VLM_API_KEY` 时共用 `LLM_*` 配置。
 - 模型调用未做结果缓存与并发限流；单份成本目标（≤¥0.5/份、<90 秒）需在有 DeepSeek key 后按真实合同样本压测。
 - SQLite 用于本地/测试；生产请用 Docker Compose 的 PostgreSQL（`postgresql+psycopg://...`）。
-- 数据库无迁移工具：MVP 用 `create_all`，后续表结构变更需引入 Alembic 或手工迁移。
+- 数据库无完整迁移工具：MVP 用 `create_all` + 启动时轻量补列（已自动兼容旧库补 `jobs.revision`），后续结构性变更建议引入 Alembic。
 - 部署上线所需的域名、HTTPS 证书、对象存储、微信/支付商户配置等由主人后续提供；当前仅提供本地 Compose + Caddy 反代。

@@ -62,6 +62,9 @@ def test_secure_defaults(monkeypatch):
         "MAX_UPLOAD_FILES",
         "MAX_UPLOAD_MB",
         "MAX_PAGES",
+        "MAX_BLOCK_CHARS",
+        "MAX_TEXT_CHARS",
+        "TRUSTED_PROXIES",
     ]:
         monkeypatch.delenv(key, raising=False)
     settings = Settings(_env_file=None)
@@ -73,6 +76,9 @@ def test_secure_defaults(monkeypatch):
     assert settings.llm_max_findings == 10
     assert settings.max_total_upload_mb == 60
     assert settings.max_upload_files == 20
+    assert settings.max_block_chars == 50000
+    assert settings.max_text_chars == 200000
+    assert settings.trusted_proxies == "127.0.0.1,::1"
     assert settings.anonymous_jobs_per_hour == 5
     assert settings.jobs_per_user_per_day == 30
     assert settings.max_active_jobs == 50
@@ -425,9 +431,196 @@ def test_pair_code_token_and_paired_token_share_user_jobs(client, rental_payload
     assert client.get(f"/api/v1/jobs/{web_job}", headers=web_headers).status_code == 200
     assert client.get(f"/api/v1/jobs/{web_job}", headers=ext_headers).status_code == 200
 
-    # 已带 web token 生成新配对码：不再返回新 web token，沿用同一用户
+    # 已带 web token 生成新配对码：仍返回本用户有效 token（兼容 Web 二次点击），同用户
     pc2 = client.post("/api/v1/auth/pair-code", headers=web_headers).json()
     assert pc2["user_id"] == pc["user_id"]
-    assert "token" not in pc2
+    assert pc2["token"]
+    web_headers2 = {"Authorization": f"Bearer {pc2['token']}"}
+    # 新 web token 与扩展 token 同用户、共享任务权限；旧 token 继续有效
     paired2 = client.post("/api/v1/auth/pair", json={"code": pc2["code"]}).json()
     assert paired2["user_id"] == pc["user_id"]
+    for tok in (pc["token"], pc2["token"], paired2["token"]):
+        headers = {"Authorization": f"Bearer {tok}"}
+        assert client.get(f"/api/v1/jobs/{web_job}", headers=headers).status_code == 200
+        check_pc = client.post("/api/v1/auth/pair-code", headers=headers).json()
+        assert check_pc["user_id"] == pc["user_id"]
+    assert web_headers2["Authorization"].split(" ", 1)[1] == pc2["token"]
+
+
+# ── 复审后新增修复回归 ─────────────────────────────────────────────────
+
+
+def test_trusted_proxy_uses_real_client_ip_and_ignores_spoofed_left_entries(
+    client, settings_env, rental_payload
+):
+    """受信反代场景：取 XFF 最右侧真实客户端 IP；客户端伪造的左侧项无效。"""
+    from app.main import _reset_anonymous_limiter
+
+    settings_env.worker_inline = True
+    settings_env.anonymous_jobs_per_hour = 1
+    settings_env.trusted_proxies = "testclient"
+    _reset_anonymous_limiter()
+
+    # 最右侧是反代追加的真实客户端 203.0.113.10；左侧 198.51.100.99 是伪造项
+    first = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload, ensure_ascii=False)},
+        headers={"X-Forwarded-For": "198.51.100.99, 203.0.113.10"},
+    )
+    assert first.status_code == 202, first.text
+    # 换一个伪造左侧项仍识别为同一真实客户端，命中 429
+    second = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload, ensure_ascii=False)},
+        headers={"X-Forwarded-For": "198.51.100.100, 203.0.113.10"},
+    )
+    assert second.status_code == 429
+    # 不同真实客户端允许创建（配额用完后仍可验证不同 key）
+    settings_env.anonymous_jobs_per_hour = 2
+    other = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload, ensure_ascii=False)},
+        headers={"X-Forwarded-For": "203.0.113.11"},
+    )
+    assert other.status_code == 202
+
+
+def test_untrusted_peer_cannot_spoof_xff_client_ip(client, settings_env, rental_payload):
+    """未受信直连来源忽略 XFF，换伪造头无法绕过匿名限流。"""
+    from app.main import _reset_anonymous_limiter
+
+    settings_env.anonymous_jobs_per_hour = 1
+    settings_env.trusted_proxies = "127.0.0.1,::1"
+    _reset_anonymous_limiter()
+
+    first = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload, ensure_ascii=False)},
+        headers={"X-Forwarded-For": "203.0.113.10"},
+    )
+    assert first.status_code == 202
+    second = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload, ensure_ascii=False)},
+        headers={"X-Forwarded-For": "203.0.113.99"},
+    )
+    assert second.status_code == 429
+
+
+def test_anonymous_limiter_prunes_stale_keys(client, settings_env, rental_payload):
+    """_ANON_HITS 中过期窗口的 key 会被清理，避免内存持续增长。"""
+    import time
+
+    import app.main as main_mod
+
+    settings_env.anonymous_jobs_per_hour = 100
+    with main_mod._ANON_LOCK:
+        main_mod._ANON_HITS["expired-key"] = [time.time() - 7200]
+        main_mod._ANON_HITS["fresh-key"] = [time.time()]
+    _create_text_job(client, rental_payload)
+    with main_mod._ANON_LOCK:
+        assert "expired-key" not in main_mod._ANON_HITS
+        assert "fresh-key" in main_mod._ANON_HITS
+
+
+def test_init_db_migrates_legacy_jobs_table_without_revision(tmp_path):
+    """旧库 jobs 表缺少 revision 列时，init_db 幂等补列且历史行默认 0。"""
+    from sqlalchemy import create_engine, inspect, text
+
+    from app import db
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'legacy.db'}"
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE jobs (id VARCHAR(32) PRIMARY KEY, "
+                "user_id VARCHAR(64) NOT NULL DEFAULT '')"
+            )
+        )
+        conn.execute(text("INSERT INTO jobs (id, user_id) VALUES ('legacy-job', '')"))
+    engine.dispose()
+
+    db.init_db(url)
+    db.init_db(url)  # 幂等
+    with db.get_engine().connect() as conn:
+        columns = {c["name"] for c in inspect(conn).get_columns("jobs")}
+        assert "revision" in columns
+        revision = conn.execute(
+            text("SELECT revision FROM jobs WHERE id = 'legacy-job'")
+        ).scalar_one()
+        assert revision == 0
+
+
+def test_text_payload_char_limits(client, settings_env):
+    """text_payload 单块与总字符数超限被拒绝。"""
+    settings_env.max_block_chars = 10
+    settings_env.max_text_chars = 15
+    over_block = client.post(
+        "/api/v1/jobs",
+        data={
+            "text_payload": json.dumps(
+                {"blocks": [{"page_no": 1, "text": "x" * 11}], "filename": "a.txt"}
+            )
+        },
+    )
+    assert over_block.status_code == 400
+    over_total = client.post(
+        "/api/v1/jobs",
+        data={
+            "text_payload": json.dumps(
+                {
+                    "blocks": [
+                        {"page_no": 1, "text": "x" * 10},
+                        {"page_no": 2, "text": "y" * 10},
+                    ],
+                    "filename": "a.txt",
+                }
+            )
+        },
+    )
+    assert over_total.status_code == 400
+
+
+def test_anonymous_append_counts_toward_rate_limit(client, settings_env):
+    """匿名追加同样消耗小时限流（先创建 1 次，再追加即 429）。"""
+    from app.main import _reset_anonymous_limiter
+
+    settings_env.worker_inline = False
+    settings_env.anonymous_jobs_per_hour = 1
+    settings_env.trusted_proxies = "127.0.0.1,::1"
+    _reset_anonymous_limiter()
+    created = client.post(
+        "/api/v1/jobs",
+        files=[("file", ("a.pdf", b"%PDF-1.4\n", "application/pdf"))],
+    )
+    assert created.status_code == 202, created.text
+    job_id = created.json()["job_id"]
+    appended = client.post(
+        "/api/v1/jobs",
+        data={"job_id": job_id},
+        files=[("file", ("b.pdf", b"%PDF-1.4\n", "application/pdf"))],
+    )
+    assert appended.status_code == 429
+
+
+def test_user_append_counts_toward_quota(client, settings_env):
+    """登录用户追加也检查配额：日创建配额已满时拒绝追加。"""
+    settings_env.worker_inline = False
+    settings_env.jobs_per_user_per_day = 1
+    user = _login(client, "append-quota-user")
+    headers = {"Authorization": f"Bearer {user['token']}"}
+    created = client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        files=[("file", ("a.pdf", b"%PDF-1.4\n", "application/pdf"))],
+    )
+    assert created.status_code == 202, created.text
+    job_id = created.json()["job_id"]
+    appended = client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        data={"job_id": job_id},
+        files=[("file", ("b.pdf", b"%PDF-1.4\n", "application/pdf"))],
+    )
+    assert appended.status_code == 429

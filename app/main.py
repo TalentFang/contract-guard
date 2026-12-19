@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -178,12 +179,58 @@ def _reset_anonymous_limiter() -> None:
         _ANON_HITS.clear()
 
 
+def _is_trusted_proxy(value: str, trusted_config: str) -> bool:
+    """判断地址是否属于受信代理（支持精确主机名/字符串、IP、CIDR 网段）。"""
+    if not value:
+        return False
+    value_ip = None
+    try:
+        value_ip = ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    for raw in trusted_config.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        if value == token:
+            return True
+        try:
+            if "/" in token:
+                if value_ip is not None and value_ip in ipaddress.ip_network(token, strict=False):
+                    return True
+            else:
+                token_ip = ipaddress.ip_address(token)
+                if value_ip is not None and token_ip == value_ip:
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
+def _client_ip(request: Request, settings: Settings) -> str:
+    """取真实客户端 IP：仅当直连来源是受信反代时，按从右到左跳过受信代理解析 XFF。"""
+    peer = request.client.host if request.client else "unknown"
+    if not _is_trusted_proxy(peer, settings.trusted_proxies):
+        return peer
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    chain = [part.strip() for part in forwarded.split(",") if part.strip()]
+    chain.append(peer)
+    for candidate in reversed(chain):
+        if not _is_trusted_proxy(candidate, settings.trusted_proxies):
+            return candidate
+    return peer
+
+
 def _enforce_anonymous_rate(settings: Settings, request: Request) -> None:
-    """按 IP 摘要对匿名创建任务做小时级限流。"""
-    host = request.client.host if request.client else "unknown"
+    """按真实客户端 IP 摘要做小时级匿名限流，并清理过期计数键。"""
+    host = _client_ip(request, settings)
     key = hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
     now = time.time()
     with _ANON_LOCK:
+        # 清理一小时前已无有效计数的 key，避免长期运行内存增长
+        stale = [k for k, v in _ANON_HITS.items() if not v or v[-1] <= now - 3600]
+        for k in stale:
+            _ANON_HITS.pop(k, None)
         hits = [t for t in _ANON_HITS.get(key, []) if t > now - 3600]
         if len(hits) >= max(1, settings.anonymous_jobs_per_hour):
             raise HTTPException(429, "匿名创建任务过于频繁，请登录或稍后再试")
@@ -191,11 +238,17 @@ def _enforce_anonymous_rate(settings: Settings, request: Request) -> None:
         _ANON_HITS[key] = hits
 
 
-def _enforce_job_quota(session: Session, settings: Settings, user: User | None) -> None:
-    """创建前检查全局/用户活跃任务上限与用户日创建配额。"""
-    active = session.scalar(
-        select(func.count(Job.id)).where(Job.status.in_(ACTIVE_JOB_STATUSES))
-    ) or 0
+def _enforce_job_quota(
+    session: Session,
+    settings: Settings,
+    user: User | None,
+    exclude_job_id: str | None = None,
+) -> None:
+    """检查全局/用户活跃任务上限与用户日创建配额；追加时可排除当前任务自身。"""
+    active_query = select(func.count(Job.id)).where(Job.status.in_(ACTIVE_JOB_STATUSES))
+    if exclude_job_id:
+        active_query = active_query.where(Job.id != exclude_job_id)
+    active = session.scalar(active_query) or 0
     if active >= settings.max_active_jobs:
         raise HTTPException(429, "系统当前任务较多，请稍后再试")
     if user is None:
@@ -206,11 +259,12 @@ def _enforce_job_quota(session: Session, settings: Settings, user: User | None) 
     ) or 0
     if created >= settings.jobs_per_user_per_day:
         raise HTTPException(429, "今日创建任务次数已达上限，请明天再试")
-    user_active = session.scalar(
-        select(func.count(Job.id)).where(
-            Job.user_id == user.id, Job.status.in_(ACTIVE_JOB_STATUSES)
-        )
-    ) or 0
+    user_active_query = select(func.count(Job.id)).where(
+        Job.user_id == user.id, Job.status.in_(ACTIVE_JOB_STATUSES)
+    )
+    if exclude_job_id:
+        user_active_query = user_active_query.where(Job.id != exclude_job_id)
+    user_active = session.scalar(user_active_query) or 0
     if user_active >= settings.max_active_jobs_per_user:
         raise HTTPException(429, "您的待处理任务较多，请等待完成后再试")
 
@@ -338,8 +392,12 @@ def _register_routes(app: FastAPI) -> None:
             session.flush()
             extra = {"token": _issue_token(session, user.id, kind="web"), "user_id": user.id}
         else:
-            # 已登录用户沿用同一 user_id，不重复下发 web token
-            extra = {"user_id": user.id}
+            # 已登录用户沿用同一 user_id，同时下发本用户新的有效 web token
+            # （Web 端每次点「生成配对码」都期望拿到 token；旧 token 继续有效不破坏现有会话）
+            extra = {
+                "token": _issue_token(session, user.id, kind="web"),
+                "user_id": user.id,
+            }
 
         code = secrets.token_hex(4).upper()
         for _ in range(5):
@@ -473,22 +531,48 @@ def _register_routes(app: FastAPI) -> None:
                 raise HTTPException(400, "text_payload 中没有文本内容")
             if len(parsed_payload.blocks) > settings.max_pages:
                 raise HTTPException(400, f"合同页数超过上限（最多 {settings.max_pages} 页）")
+            if any(len(b.text) > settings.max_block_chars for b in parsed_payload.blocks):
+                raise HTTPException(
+                    400, f"text_payload 单个文本块不能超过 {settings.max_block_chars} 字符"
+                )
+            total_chars = sum(len(b.text) for b in parsed_payload.blocks)
+            if total_chars > settings.max_text_chars:
+                raise HTTPException(
+                    400, f"text_payload 总文本不能超过 {settings.max_text_chars} 字符"
+                )
         else:
+            if len(uploads) > settings.max_upload_files:
+                raise HTTPException(400, f"单次最多上传 {settings.max_upload_files} 个文件")
             per_file_limit = settings.max_upload_mb * 1024 * 1024
+            total_limit = settings.max_total_upload_mb * 1024 * 1024
             for up in uploads:
                 original = Path(up.filename or "upload.pdf").name
                 ext = Path(original).suffix.lower()
                 if ext not in PDF_EXTS | IMAGE_EXTS:
                     raise HTTPException(400, "仅支持 PDF、JPG、PNG、WEBP 格式的文件")
-                data = await up.read()
-                if not data:
+                # 分块读取并实时校验，累计超限立即中止，避免全部读入内存
+                chunks: list[bytes] = []
+                file_size = 0
+                while True:
+                    chunk = await up.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    file_size += len(chunk)
+                    if file_size > per_file_limit:
+                        raise HTTPException(
+                            400, f"单个文件不能超过 {settings.max_upload_mb} MB"
+                        )
+                    if total_size + file_size > total_limit:
+                        raise HTTPException(
+                            400,
+                            f"单个任务文件总大小不能超过 {settings.max_total_upload_mb} MB",
+                        )
+                    chunks.append(chunk)
+                if not chunks:
                     raise HTTPException(400, "上传文件为空")
-                if len(data) > per_file_limit:
-                    raise HTTPException(400, f"单个文件不能超过 {settings.max_upload_mb} MB")
-                total_size += len(data)
+                data = b"".join(chunks)
+                total_size += file_size
                 upload_data.append((original, ext, data))
-            if len(upload_data) > settings.max_upload_files:
-                raise HTTPException(400, f"单次最多上传 {settings.max_upload_files} 个文件")
 
         expected_revision = 0
         if append_mode:
@@ -505,6 +589,10 @@ def _register_routes(app: FastAPI) -> None:
                 raise HTTPException(
                     400, f"单个任务文件总大小不能超过 {settings.max_total_upload_mb} MB"
                 )
+            # 追加同样计入匿名小时限流与账户配额，防止借追加绕过成本控制
+            if user is None:
+                _enforce_anonymous_rate(settings, request)
+            _enforce_job_quota(session, settings, user, exclude_job_id=job.id)
             expected_revision = job.revision
         else:
             if total_size > settings.max_total_upload_mb * 1024 * 1024:

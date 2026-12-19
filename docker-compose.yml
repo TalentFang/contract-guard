@@ -22,7 +22,11 @@ x-app-env: &app-env
   MAX_TOTAL_UPLOAD_MB: ${MAX_TOTAL_UPLOAD_MB:-60}
   MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-20}
   MAX_PAGES: ${MAX_PAGES:-20}
+  MAX_BLOCK_CHARS: ${MAX_BLOCK_CHARS:-50000}
+  MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-200000}
   LLM_MAX_FINDINGS: ${LLM_MAX_FINDINGS:-10}
+  # 受信反代：Docker 私网 + 本机；只有这些来源的 X-Forwarded-For 会被采信
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1,::1}
   ANONYMOUS_JOBS_PER_HOUR: ${ANONYMOUS_JOBS_PER_HOUR:-5}
   JOBS_PER_USER_PER_DAY: ${JOBS_PER_USER_PER_DAY:-30}
   MAX_ACTIVE_JOBS: ${MAX_ACTIVE_JOBS:-50}
@@ -55,7 +59,8 @@ services:
     volumes:
       - uploads:/data/uploads
     ports:
-      - "${API_PORT:-8000}:8000"
+      # 仅绑定宿主机回环地址：外网流量必须经 Caddy 反代，避免直连伪造 XFF
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy

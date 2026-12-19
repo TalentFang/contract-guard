@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -65,13 +66,36 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+def _run_light_migrations(engine: Engine) -> None:
+    """轻量幂等补列：兼容 create_all 不会为旧表新增列的升级场景。"""
+    inspector = inspect(engine)
+    if not inspector.has_table("jobs"):
+        return
+    columns = {c["name"] for c in inspector.get_columns("jobs")}
+    if "revision" in columns:
+        return
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            )
+    except (OperationalError, ProgrammingError):
+        # 多进程同时启动（api + worker）时可能并发补列；确认列已存在则视为成功
+        inspector = inspect(engine)
+        columns = {c["name"] for c in inspector.get_columns("jobs")}
+        if "revision" not in columns:
+            raise
+
+
 def init_db(url: str | None = None) -> None:
-    """建表（MVP 阶段无需迁移工具，启动时 create_all）。"""
+    """建表 + 轻量补列迁移（MVP 阶段不引入 Alembic）。"""
     if url is not None:
         configure(url)
     from . import models  # noqa: F401  确保模型已注册
 
-    Base.metadata.create_all(bind=get_engine())
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    _run_light_migrations(engine)
 
 
 def get_db() -> Iterator[Session]:
