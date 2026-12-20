@@ -13,6 +13,9 @@ x-logging: &default-logging
 x-app-env: &app-env
   APP_NAME: ${APP_NAME:-合同避坑审查}
   APP_ENV: ${APP_ENV:-development}
+  VERSION: ${VERSION:-0.1.0}
+  # 供 API/worker 的 production 启动自检读取（应用实际连接串见 DATABASE_URL）
+  POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env file}"
   DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-contract}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env file}@postgres:5432/${POSTGRES_DB:-contract_guard}"
   UPLOAD_DIR: /data/uploads
   RETENTION_DAYS: ${RETENTION_DAYS:-7}
@@ -24,6 +27,7 @@ x-app-env: &app-env
   MAX_TOTAL_UPLOAD_MB: ${MAX_TOTAL_UPLOAD_MB:-60}
   MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-20}
   MAX_PAGES: ${MAX_PAGES:-20}
+  MAX_IMAGE_PIXELS: ${MAX_IMAGE_PIXELS:-40000000}
   MAX_BLOCK_CHARS: ${MAX_BLOCK_CHARS:-50000}
   MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-200000}
   LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}

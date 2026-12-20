@@ -29,10 +29,10 @@
 
 ### 2.1 应用/Compose 共享（写入生产 env 文件）
 
-- 基础：`APP_NAME`（默认 `合同避坑审查`）、`APP_ENV`（`development|production`，默认 `development`；production 会在 api+worker 触发启动自检）
-- 数据库：`POSTGRES_USER`（默认 `contract`）、`POSTGRES_PASSWORD`（**必填，无弱默认**；Compose 使用 `${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env file}` 强制报错）、`POSTGRES_DB`（默认 `contract_guard`）
+- 基础：`APP_NAME`（默认 `合同避坑审查`）、`VERSION`（默认 `0.1.0`）、`APP_ENV`（`development|production`，默认 `development`；production 会在 api+worker 触发启动自检）
+- 数据库：`POSTGRES_USER`（默认 `contract`）、`POSTGRES_PASSWORD`（**必填，无弱默认**；Compose 使用 `${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env file}` 强制报错；同时透传给 api/worker 供 production 启动自检，避免被误判为缺失）、`POSTGRES_DB`（默认 `contract_guard`）
 - 管理/支付：`ADMIN_TOKEN`（生产随机长串，留空则管理接口 503）、`ALLOW_MOCK_PAYMENT`（默认 `false`）
-- 保留/上传限制：`RETENTION_DAYS`、`MAX_UPLOAD_MB`、`MAX_TOTAL_UPLOAD_MB`、`MAX_UPLOAD_FILES`、`MAX_PAGES`、`MAX_BLOCK_CHARS`、`MAX_TEXT_CHARS`
+- 保留/上传限制：`RETENTION_DAYS`、`MAX_UPLOAD_MB`、`MAX_TOTAL_UPLOAD_MB`、`MAX_UPLOAD_FILES`、`MAX_PAGES`、`MAX_IMAGE_PIXELS`、`MAX_BLOCK_CHARS`、`MAX_TEXT_CHARS`
 - LLM：`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_TIMEOUT_SECONDS`、`LLM_MAX_INPUT_CHARS`、`LLM_SESSION_ID`、`LLM_MAX_FINDINGS`
 - 视觉/OCR：`VLM_BASE_URL`、`VLM_API_KEY`、`VLM_MODEL`、`OCR_ENABLED`、`OCR_MIN_TEXT_CHARS`、`OCR_DPI`、`OCR_MIN_SCORE`
 - worker/配额/配对/CORS/微信：`WORKER_POLL_SECONDS`、`CLEANUP_INTERVAL_SECONDS`、`ANONYMOUS_JOBS_PER_HOUR`、`JOBS_PER_USER_PER_DAY`、`MAX_ACTIVE_JOBS`、`MAX_ACTIVE_JOBS_PER_USER`、`PAIRING_CODE_TTL_SECONDS`、`CORS_ORIGINS`、`TRUSTED_PROXIES`、`WX_APPID`、`WX_SECRET`、`DEV_AUTH_ENABLED`
