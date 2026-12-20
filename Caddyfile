@@ -1,4 +1,18 @@
-:80 {
+{$DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
+
+	# ACME_EMAIL=internal -> tls internal（本地自签）；生产填写真实邮箱走 ACME
+	tls {$ACME_EMAIL:internal}
+
 	# API（FastAPI）：/api/v1/*
 	handle /api/* {
 		# 单任务上传总上限 60MB，留出 multipart 开销，反代层限制请求体 70MB
@@ -9,10 +23,8 @@
 		reverse_proxy api:8000
 	}
 
-	# 可选：前端 H5 静态构建产物（挂载到 /srv/web）；未提供时返回提示
+	# 前端 Node 静态服务：动态 /assets/config.js、深链路由与私有收款码单文件
 	handle {
-		root * /srv/web
-		try_files {path} /index.html
-		file_server
+		reverse_proxy web:5173
 	}
 }
