@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Iterator
 
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import create_engine, delete, event, func, inspect, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -66,25 +67,78 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+def _column_length(column: dict) -> int | None:
+    """从 inspector 列信息解析 VARCHAR(n) 的声明长度（无法解析返回 None）。"""
+    raw = column.get("type")
+    length = getattr(raw, "length", None)
+    if isinstance(length, int):
+        return length
+    import re
+
+    match = re.search(r"\((\d+)\)", str(raw or ""))
+    return int(match.group(1)) if match else None
+
+
 def _run_light_migrations(engine: Engine) -> None:
-    """轻量幂等补列：兼容 create_all 不会为旧表新增列的升级场景。"""
+    """轻量幂等迁移：补列 + 扩宽 code 列（旧短码作废，create_all 不会改旧列）。"""
     inspector = inspect(engine)
-    if not inspector.has_table("jobs"):
-        return
-    columns = {c["name"] for c in inspector.get_columns("jobs")}
-    if "revision" in columns:
-        return
-    try:
-        with engine.begin() as conn:
-            conn.execute(
-                text("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
-            )
-    except (OperationalError, ProgrammingError):
-        # 多进程同时启动（api + worker）时可能并发补列；确认列已存在则视为成功
-        inspector = inspect(engine)
+
+    # 1) jobs.revision（旧库补列）
+    if inspector.has_table("jobs"):
         columns = {c["name"] for c in inspector.get_columns("jobs")}
         if "revision" not in columns:
-            raise
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+                    )
+            except (OperationalError, ProgrammingError):
+                # 多进程同时启动（api + worker）时可能并发补列；确认列已存在则视为成功
+                inspector = inspect(engine)
+                columns = {c["name"] for c in inspector.get_columns("jobs")}
+                if "revision" not in columns:
+                    raise
+
+    # 2) 兑换码/配对码/权益码列扩宽到 VARCHAR(64)：旧 8 位短码随机空间不足
+    #    PostgreSQL 必须显式 ALTER COLUMN TYPE；SQLite 不强制 VARCHAR 长度，兼容跳过。
+    if engine.dialect.name == "postgresql":
+        targets = ("redeem_codes", "pairing_codes", "entitlements")
+        inspector = inspect(engine)
+        with engine.begin() as conn:
+            for table in targets:
+                if not inspector.has_table(table):
+                    continue
+                cols = {c["name"]: c for c in inspector.get_columns(table)}
+                col = cols.get("code")
+                if col is None:
+                    continue
+                length = _column_length(col)
+                if length is not None and length >= 64:
+                    continue
+                try:
+                    conn.execute(
+                        text(f"ALTER TABLE {table} ALTER COLUMN code TYPE VARCHAR(64)")
+                    )
+                except (OperationalError, ProgrammingError):
+                    # 多进程并发迁移：再次确认已扩宽则视为成功
+                    fresh = {c["name"]: c for c in inspect(conn).get_columns(table)}
+                    fresh_len = _column_length(fresh.get("code", {}))
+                    if fresh_len is None or fresh_len < 64:
+                        raise
+
+    # 3) 旧短码作废（幂等，SQLite/PostgreSQL 均执行）：
+    #    未使用的旧兑换码（新格式为 CG- + 32 hex = 35 字符）置为过期；
+    #    旧配对码（新格式为 32 位 hex）直接删除，短码随机空间不足不可继续使用。
+    from .models import PairingCode, RedeemCode, utcnow
+
+    now = utcnow()
+    with engine.begin() as conn:
+        conn.execute(
+            update(RedeemCode)
+            .where(RedeemCode.used_at.is_(None), func.length(RedeemCode.code) != 35)
+            .values(expires_at=now - dt.timedelta(seconds=1))
+        )
+        conn.execute(delete(PairingCode).where(func.length(PairingCode.code) != 32))
 
 
 def init_db(url: str | None = None) -> None:

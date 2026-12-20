@@ -13,7 +13,7 @@ import time
 from sqlalchemy import update
 
 from . import db
-from .config import Settings, get_settings
+from .config import Settings, get_settings, validate_runtime_settings
 from .models import Job
 from .services.pipeline import cleanup_expired, process_job
 
@@ -70,6 +70,7 @@ def run_forever(
 ) -> int:
     """worker 主循环；返回处理的任务数。"""
     settings = settings or get_settings()
+    validate_runtime_settings(settings)
     settings.ensure_dirs()
     db.init_db()
     poll = max(0.2, settings.worker_poll_seconds)

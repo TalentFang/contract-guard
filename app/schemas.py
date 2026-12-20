@@ -23,7 +23,7 @@ class TextPayload(BaseModel):
 
 
 class PairRequest(BaseModel):
-    code: str = Field(min_length=1, max_length=32)
+    code: str = Field(min_length=1, max_length=64)
 
 
 class WxLoginRequest(BaseModel):
@@ -31,7 +31,7 @@ class WxLoginRequest(BaseModel):
 
 
 class RedeemRequest(BaseModel):
-    code: str = Field(min_length=1, max_length=32)
+    code: str = Field(min_length=1, max_length=64)
 
 
 MAX_EVENT_PROP_KEYS = 10

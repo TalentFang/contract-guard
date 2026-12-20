@@ -133,12 +133,13 @@ def test_admin_code_format_and_collision_retry(client, settings_env, monkeypatch
     from app.models import RedeemCode
     from app import main as main_mod
 
-    # 预置冲突码，第一次生成会撞上并重试
+    a32 = "A" * 32
+    # 预置冲突码，第一次生成会撞上并重试（128bit：CG- + 32 位 hex）
     with db.get_session_factory()() as session:
-        session.add(RedeemCode(code="CG-AAAAAAAA"))
+        session.add(RedeemCode(code="CG-" + a32))
         session.commit()
 
-    seq = iter(["AAAAAAAA", "BBBBBBBB", "CCCCCCCC", "DDDDDDDD"])
+    seq = iter([a32, "B" * 32, "C" * 32, "D" * 32])
     monkeypatch.setattr(main_mod.secrets, "token_hex", lambda n: next(seq))
     resp = client.post(
         "/api/v1/admin/redeem-codes",
@@ -146,10 +147,9 @@ def test_admin_code_format_and_collision_retry(client, settings_env, monkeypatch
         headers={"X-Admin-Token": "test-admin"},
     )
     assert resp.status_code == 200, resp.text
-    codes = resp.json()["codes"] == ["CG-BBBBBBBB", "CG-CCCCCCCC"]
-    assert codes
+    assert resp.json()["codes"] == ["CG-" + "B" * 32, "CG-" + "C" * 32]
     for code in resp.json()["codes"]:
-        assert len(code) == 11 and code.startswith("CG-")
+        assert len(code) == 35 and code.startswith("CG-")
 
 
 # ── 限流 / 配额 / 上传上限 ─────────────────────────────────────────────

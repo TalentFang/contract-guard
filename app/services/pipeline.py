@@ -472,7 +472,7 @@ def process_job(
             )
             if res.rowcount != 1:
                 session.rollback()
-                logger.info("job %s stale revision %s, skip save", job_id, rev)
+                logger.info("stale revision %s, skip save", rev)
                 return
             existing = session.query(Report).filter(Report.job_id == job_id).one_or_none()
             if existing is None:
@@ -482,14 +482,14 @@ def process_job(
                 existing.summary = summary
             session.commit()
             logger.info(
-                "job %s done: clauses=%s findings=%s engine=%s",
-                job_id, len(clauses), len(findings), engine_mode,
+                "done: clauses=%s findings=%s engine=%s",
+                len(clauses), len(findings), engine_mode,
             )
         except ParseError as exc:
             session.rollback()
             _fail(session, job_id, rev, str(exc), settings)
         except Exception:
-            logger.exception("job %s failed", job_id)
+            logger.exception("job failed")
             session.rollback()
             _fail(session, job_id, rev, "处理失败，请稍后重试", settings)
 

@@ -26,6 +26,54 @@ class ParseError(Exception):
     """面向用户的解析错误（消息可直接展示）。"""
 
 
+_IMAGE_MAGIC = (
+    ("png", (b"\x89PNG\r\n\x1a\n",)),
+    ("jpeg", (b"\xff\xd8\xff",)),
+    ("webp", (b"RIFF",)),
+    ("bmp", (b"BM",)),
+)
+_EXT_IMAGE_KIND = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".bmp": "bmp"}
+
+
+def _detect_image_kind(data: bytes) -> str | None:
+    for kind, signatures in _IMAGE_MAGIC:
+        if any(data.startswith(sig) for sig in signatures):
+            if kind == "webp" and data[8:12] != b"WEBP":
+                continue
+            return kind
+    return None
+
+
+def validate_upload_bytes(data: bytes, ext: str, max_image_pixels: int = 50_000_000) -> None:
+    """上传内容校验：magic bytes 与扩展名一致 + 图片像素上限（防伪装扩展名/解压炸弹）。"""
+    if ext in PDF_EXTS:
+        if not data.startswith(b"%PDF-"):
+            raise ParseError("文件内容与扩展名不一致或已损坏（需要有效的 PDF 文件）")
+        return
+    expected = _EXT_IMAGE_KIND.get(ext)
+    if expected is None:
+        raise ParseError("仅支持 PDF、JPG、PNG、WEBP 格式的文件")
+    detected = _detect_image_kind(data)
+    if detected is None:
+        raise ParseError("文件内容与扩展名不一致或已损坏（无法识别为有效图片）")
+    if detected != expected:
+        raise ParseError("文件内容与扩展名不一致或已损坏")
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            width, height = img.size
+            fmt = (img.format or "").lower()
+    except Exception as exc:
+        raise ParseError("文件内容与扩展名不一致或已损坏（无法打开图片）") from exc
+    if fmt and fmt != expected:
+        raise ParseError("文件内容与扩展名不一致或已损坏")
+    if width <= 0 or height <= 0 or width * height > max_image_pixels:
+        raise ParseError(f"图片像素超过上限（最多 {max_image_pixels} 像素）")
+
+
 @dataclass
 class PageText:
     page_no: int  # 1-based
@@ -195,6 +243,7 @@ def _parse_image(path: Path, settings: Settings) -> list[PageText]:
         img_bytes = path.read_bytes()
     except OSError as exc:
         raise ParseError("读取图片失败，请重新上传") from exc
+    validate_upload_bytes(img_bytes, path.suffix.lower(), settings.max_image_pixels)
     text, source = _recognize_image(img_bytes, settings)
     if _visible_len(text) == 0:
         raise ParseError(

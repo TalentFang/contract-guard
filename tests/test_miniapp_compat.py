@@ -202,14 +202,18 @@ def test_mock_redeem_codes_and_switch(client, settings_env, rental_payload):
         report = client.get(f"/api/v1/jobs/{job_id}").json()["report"]
         assert report["unlocked"] is True
 
-    # 只认精确演示码，任意 MOCK-XXXX 不再放行
+    # 只认精确演示码，任意 MOCK-XXXX 不再放行（统一 400）
     job_id = _create_text_job(client, rental_payload)
-    assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-ABCD"}).status_code == 404
+    bad = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-ABCD"})
+    assert bad.status_code == 400
+    assert bad.json()["detail"] == "兑换码无效或已使用"
 
     # 关闭模拟支付后：MOCK 系列失效，/mock-pay 返回 403
     settings_env.allow_mock_payment = False
     job_id = _create_text_job(client, rental_payload)
-    assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"}).status_code == 404
+    bad = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"})
+    assert bad.status_code == 400
+    assert bad.json()["detail"] == "兑换码无效或已使用"
     assert client.post(f"/api/v1/jobs/{job_id}/mock-pay").status_code == 403
 
 

@@ -106,9 +106,10 @@ def test_text_job_flow_locked_then_redeem_and_export(client, settings_env, renta
     assert all(r["quote"] and r["reason"] and r["fix"] for r in unlocked["risks"])
     assert "押金不予退还" in client.get(f"/api/v1/jobs/{job_id}/export").text
 
-    # 无效兑换码
+    # 无效兑换码：与已用/过期统一 400 文案，避免枚举
     bad = client.post(f"/api/v1/jobs/{second['job_id']}/redeem", json={"code": "NOPE-0000"})
-    assert bad.status_code == 404
+    assert bad.status_code == 400
+    assert bad.json()["detail"] == "兑换码无效或已使用"
 
 
 def test_mock_pay_unlocks(client, rental_payload):
@@ -140,11 +141,12 @@ def test_pair_code_and_pair(client):
     pair_body = paired.json()
     assert pair_body["token"] and pair_body["user_id"] == body["user_id"]
 
-    # 一次性：重复使用失败
+    # 一次性：重复使用失败；无效/已用统一 400 文案
     again = client.post("/api/v1/auth/pair", json={"code": body["code"]})
     assert again.status_code == 400
     missing = client.post("/api/v1/auth/pair", json={"code": "NOPE1234"})
-    assert missing.status_code == 404
+    assert missing.status_code == 400
+    assert missing.json()["detail"] == again.json()["detail"] == "配对码无效或已使用"
 
     # 已带 web token 再生成配对码：返回本用户新的有效 token（兼容 Web 端二次点击），沿用同一用户
     pc2 = client.post(
@@ -174,6 +176,7 @@ def test_pair_code_expires(client):
         session.commit()
     resp = client.post("/api/v1/auth/pair", json={"code": body["code"]})
     assert resp.status_code == 400
+    assert resp.json()["detail"] == "配对码无效或已使用"
 
 
 def test_wx_login_dev_fallback_same_code_same_user(client):

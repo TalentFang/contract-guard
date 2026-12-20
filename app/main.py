@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import db
-from .config import Settings, get_settings
+from .config import Settings, get_settings, validate_runtime_settings
 from .models import (
     AuthToken,
     Entitlement,
@@ -35,7 +35,7 @@ from .models import (
     User,
     utcnow,
 )
-from .parse import IMAGE_EXTS, PDF_EXTS
+from .parse import IMAGE_EXTS, PDF_EXTS, ParseError, validate_upload_bytes
 from .schemas import (
     AdminRedeemCodesRequest,
     EventRequest,
@@ -58,6 +58,34 @@ ACTIVE_JOB_STATUSES = ("queued", "parsing", "reviewing")
 # 匿名创建限流用内存计数（key 为 IP 摘要，不保存原始 IP）
 _ANON_LOCK = threading.Lock()
 _ANON_HITS: dict[str, list[float]] = {}
+# 通用单进程内存限流（(bucket, IP 摘要) -> 命中时间戳）；多实例部署需改用共享存储
+_RATE_LOCK = threading.Lock()
+_RATE_HITS: dict[tuple[str, str], list[float]] = {}
+_RATE_LIMITS: dict[str, tuple[int, float]] = {
+    "pair": (20, 3600.0),
+    "redeem": (30, 3600.0),
+    "redeem_fail": (10, 3600.0),
+    "job_read": (600, 60.0),
+    "export_delete": (60, 3600.0),
+    "events": (120, 60.0),
+}
+_RATE_MESSAGE = "请求过于频繁，请稍后再试"
+_REDEEM_ERROR = "兑换码无效或已使用"
+_PAIR_ERROR = "配对码无效或已使用"
+
+
+def _rate_limits_from_settings(settings: Settings) -> dict[str, tuple[int, float]]:
+    """限流阈值统一来自 config.py（可用环境变量覆盖）。"""
+    return {
+        # pair-code 生成与 /auth/pair 共用同一 20 次/小时/IP 桶
+        "pair": (max(1, settings.rate_limit_pair_per_hour), 3600.0),
+        "redeem": (max(1, settings.rate_limit_redeem_per_hour), 3600.0),
+        "redeem_fail": (max(1, settings.rate_limit_redeem_fail_per_hour), 3600.0),
+        "job_read": (max(1, settings.rate_limit_job_read_per_minute), 60.0),
+        # export 与 delete 合计 60 次/小时/IP 共用同一桶
+        "export_delete": (max(1, settings.rate_limit_export_delete_per_hour), 3600.0),
+        "events": (max(1, settings.rate_limit_events_per_minute), 60.0),
+    }
 
 
 def _authorize_job(job: Job, user: User | None) -> None:
@@ -99,6 +127,11 @@ def _start_cleanup_thread(stop: threading.Event, settings: Settings) -> None:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # 生产模式启动自检：配置不合规时拒绝启动（异常信息不含任何密钥值）
+    validate_runtime_settings(settings)
+    # 限流阈值从配置加载（每次 create_app 刷新，测试可继续覆盖 _RATE_LIMITS）
+    _RATE_LIMITS.clear()
+    _RATE_LIMITS.update(_rate_limits_from_settings(settings))
     app = FastAPI(title=settings.app_name, version=settings.version, lifespan=lifespan)
 
     # 仅使用显式配置的来源白名单；为空或 "*" 时不放开任意站点
@@ -116,6 +149,15 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        # 匿名任务凭 job_id 访问：避免 URL 经 Referer 泄露到第三方资源
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        return response
 
     _register_routes(app)
     return app
@@ -174,9 +216,17 @@ def _get_job(session: Session, job_id: str) -> Job:
 
 
 def _reset_anonymous_limiter() -> None:
-    """清空匿名额度的内存计数（测试用）。"""
+    """清空匿名及通用限流的内存计数（测试用）。"""
     with _ANON_LOCK:
         _ANON_HITS.clear()
+    with _RATE_LOCK:
+        _RATE_HITS.clear()
+
+
+def _reset_rate_limiter() -> None:
+    """仅清空通用接口限流计数（测试用）。"""
+    with _RATE_LOCK:
+        _RATE_HITS.clear()
 
 
 def _is_trusted_proxy(value: str, trusted_config: str) -> bool:
@@ -219,6 +269,54 @@ def _client_ip(request: Request, settings: Settings) -> str:
         if not _is_trusted_proxy(candidate, settings.trusted_proxies):
             return candidate
     return peer
+
+
+def _rate_key(request: Request, bucket: str) -> tuple[str, str]:
+    """按真实客户端 IP 摘要生成限流键（不保存原始 IP，伪造 XFF 无效）。"""
+    settings = get_settings()
+    host = _client_ip(request, settings)
+    return bucket, hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+
+
+def _prune_rate_hits(now: float) -> None:
+    stale = [k for k, v in _RATE_HITS.items() if not v or v[-1] <= now - 3600]
+    for k in stale:
+        _RATE_HITS.pop(k, None)
+
+
+def _rate_limited(request: Request, bucket: str) -> bool:
+    limit, window = _RATE_LIMITS[bucket]
+    key = _rate_key(request, bucket)
+    now = time.time()
+    with _RATE_LOCK:
+        _prune_rate_hits(now)
+        hits = [t for t in _RATE_HITS.get(key, []) if t > now - window]
+        _RATE_HITS[key] = hits
+        return len(hits) >= limit
+
+
+def _enforce_rate_limit(request: Request, bucket: str) -> None:
+    """滑动窗口限流：超限返回 429；命中一次即计数。"""
+    limit, window = _RATE_LIMITS[bucket]
+    key = _rate_key(request, bucket)
+    now = time.time()
+    with _RATE_LOCK:
+        _prune_rate_hits(now)
+        hits = [t for t in _RATE_HITS.get(key, []) if t > now - window]
+        if len(hits) >= limit:
+            raise HTTPException(429, _RATE_MESSAGE)
+        hits.append(now)
+        _RATE_HITS[key] = hits
+
+
+def _record_rate_hit(request: Request, bucket: str) -> None:
+    _, window = _RATE_LIMITS[bucket]
+    key = _rate_key(request, bucket)
+    now = time.time()
+    with _RATE_LOCK:
+        hits = [t for t in _RATE_HITS.get(key, []) if t > now - window]
+        hits.append(now)
+        _RATE_HITS[key] = hits
 
 
 def _enforce_anonymous_rate(settings: Settings, request: Request) -> None:
@@ -383,6 +481,7 @@ def _register_routes(app: FastAPI) -> None:
     @app.post("/api/v1/auth/pair-code")
     def create_pair_code(request: Request, session: Session = Depends(db.get_db)) -> dict:
         settings = get_settings()
+        _enforce_rate_limit(request, "pair")
         user = _optional_user(request, session)
         extra: dict = {}
         if user is None:
@@ -399,18 +498,22 @@ def _register_routes(app: FastAPI) -> None:
                 "user_id": user.id,
             }
 
-        code = secrets.token_hex(4).upper()
+        # 128bit 随机配对码（32 位 hex）
+        code = secrets.token_hex(16).upper()
         for _ in range(5):
             if session.get(PairingCode, code) is None:
                 break
-            code = secrets.token_hex(4).upper()
+            code = secrets.token_hex(16).upper()
         expires_at = utcnow() + dt.timedelta(seconds=settings.pairing_code_ttl_seconds)
         session.add(PairingCode(code=code, user_id=user.id, expires_at=expires_at))
         session.commit()
         return {"code": code, "expires_at": expires_at.isoformat() + "Z", **extra}
 
     @app.post("/api/v1/auth/pair")
-    def pair(body: PairRequest, session: Session = Depends(db.get_db)) -> dict:
+    def pair(
+        body: PairRequest, request: Request, session: Session = Depends(db.get_db)
+    ) -> dict:
+        _enforce_rate_limit(request, "pair")
         code = body.code.strip().upper()
         now = utcnow()
         # 直接条件更新原子占用：并发兑换同一个码只有一个成功，避免先读后写竞态
@@ -427,19 +530,14 @@ def _register_routes(app: FastAPI) -> None:
             row = session.get(PairingCode, code)
             if row is None:
                 session.rollback()
-                raise HTTPException(404, "配对码不存在")
+                raise HTTPException(400, _PAIR_ERROR)
             token = _issue_token(session, row.user_id, kind="extension")
             session.commit()
             return {"token": token, "user_id": row.user_id}
 
-        # 未占用成功：回滚后读取真实状态给出明确错误
+        # 无效/已用/过期统一回滚并返回同一错误，避免枚举有效配对码
         session.rollback()
-        row = session.get(PairingCode, code)
-        if row is None:
-            raise HTTPException(404, "配对码不存在")
-        if row.used_at is not None:
-            raise HTTPException(400, "配对码已使用，请在网页重新生成")
-        raise HTTPException(400, "配对码已过期，请在网页重新生成")
+        raise HTTPException(400, _PAIR_ERROR)
 
     # ── 微信小程序登录 ──
 
@@ -571,6 +669,11 @@ def _register_routes(app: FastAPI) -> None:
                 if not chunks:
                     raise HTTPException(400, "上传文件为空")
                 data = b"".join(chunks)
+                # P1-1：magic bytes / 图片头校验 + 像素上限（防伪装扩展名与解压炸弹）
+                try:
+                    validate_upload_bytes(data, ext, settings.max_image_pixels)
+                except ParseError as exc:
+                    raise HTTPException(400, str(exc)) from exc
                 total_size += file_size
                 upload_data.append((original, ext, data))
 
@@ -695,6 +798,7 @@ def _register_routes(app: FastAPI) -> None:
 
     @app.get("/api/v1/jobs/{job_id}")
     def get_job(job_id: str, request: Request, session: Session = Depends(db.get_db)) -> dict:
+        _enforce_rate_limit(request, "job_read")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
         _authorize_job(job, user)
@@ -710,11 +814,15 @@ def _register_routes(app: FastAPI) -> None:
         session: Session = Depends(db.get_db),
     ) -> dict:
         settings = get_settings()
+        _enforce_rate_limit(request, "redeem")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
         _authorize_job(job, user)
         if _job_unlocked(session, job.id):
             return {"unlocked": True}
+        # 兑换失败次数限制（防暴力枚举）；达到上限后即使后续提交正确码也先冷却
+        if _rate_limited(request, "redeem_fail"):
+            raise HTTPException(429, _RATE_MESSAGE)
         code = body.code.strip().upper()
         # 演示/模拟支付兑换码：仅在显式开启 ALLOW_MOCK_PAYMENT 的本地/测试环境可用
         if settings.allow_mock_payment and code in MOCK_REDEEM_CODES:
@@ -737,16 +845,14 @@ def _register_routes(app: FastAPI) -> None:
             session.commit()
             return {"unlocked": True}
 
-        # 未占用成功：回滚后读取真实状态，区分已用/同任务复用/过期/不存在
+        # 无效/已用/过期/不存在统一 400 文案，避免枚举兑换码；失败计入限流
         session.rollback()
         row = session.get(RedeemCode, code)
-        if row is None:
-            raise HTTPException(404, "兑换码不存在")
-        if row.used_at is not None:
+        if row is not None and row.used_at is not None:
             if row.used_by_job_id == job.id and _job_unlocked(session, job.id):
                 return {"unlocked": True}
-            raise HTTPException(400, "兑换码已被使用")
-        raise HTTPException(400, "兑换码已过期")
+        _record_rate_hit(request, "redeem_fail")
+        raise HTTPException(400, _REDEEM_ERROR)
 
     # ── 删除任务 ──
 
@@ -754,6 +860,7 @@ def _register_routes(app: FastAPI) -> None:
     def delete_job(
         job_id: str, request: Request, session: Session = Depends(db.get_db)
     ) -> dict:
+        _enforce_rate_limit(request, "export_delete")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
         _authorize_job(job, user)
@@ -774,6 +881,7 @@ def _register_routes(app: FastAPI) -> None:
     ) -> PlainTextResponse:
         if format.lower() != "md":
             raise HTTPException(400, "目前仅支持导出 md 格式")
+        _enforce_rate_limit(request, "export_delete")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
         _authorize_job(job, user)
@@ -793,12 +901,19 @@ def _register_routes(app: FastAPI) -> None:
     def record_event(
         body: EventRequest, request: Request, session: Session = Depends(db.get_db)
     ) -> dict:
+        _enforce_rate_limit(request, "events")
         user = _optional_user(request, session)
+        if body.job_id:
+            job = session.get(Job, body.job_id)
+            if job is None:
+                raise HTTPException(400, "任务不存在")
+            _authorize_job(job, user)
         session.add(
             Event(
                 name=body.name.strip()[:40],
                 user_id=user.id if user else None,
-                job_id=body.job_id,
+                # 匿名任务凭 job_id 作为能力凭证访问：埋点不落库 job_id，避免日志/数据泄露
+                job_id=None,
                 utm_source=body.utm_source,
                 utm_medium=body.utm_medium,
                 utm_campaign=body.utm_campaign,
@@ -826,10 +941,10 @@ def _register_routes(app: FastAPI) -> None:
         )
         codes: list[str] = []
         for _ in range(body.count):
-            # 8 位 hex 码 + 唯一性检查 + 唯一约束重试兜底
+            # 128bit 兑换码（CG- + 32 位 hex），唯一性检查 + 唯一约束重试兜底
             created = False
             for _try in range(10):
-                code = "CG-" + secrets.token_hex(4).upper()
+                code = "CG-" + secrets.token_hex(16).upper()
                 if session.get(RedeemCode, code) is not None:
                     continue
                 try:
