@@ -55,16 +55,32 @@ LEVEL_TITLES = {"high": "高风险", "medium": "中风险", "low": "低风险"}
 # 模拟支付模式下可直接使用的演示兑换码（真实兑换码仍由管理端生成）
 MOCK_REDEEM_CODES = {"MOCK-PAY", "MOCK-UNLOCK", "CG-MOCK"}
 ACTIVE_JOB_STATUSES = ("queued", "parsing", "reviewing")
-# 匿名创建限流用内存计数（key 为 IP 摘要，不保存原始 IP）
+# 限流用内存滑动窗口计数（key 为 IP 摘要/任务标识，不保存原始 IP）
 _ANON_LOCK = threading.Lock()
 _ANON_HITS: dict[str, list[float]] = {}
+_REDEEM_LOCK = threading.Lock()
+_REDEEM_HITS: dict[str, list[float]] = {}
+_EVENT_LOCK = threading.Lock()
+_EVENT_HITS: dict[str, list[float]] = {}
 
 
-def _authorize_job(job: Job, user: User | None) -> None:
-    """统一归属校验：有主任务必须登录且为本人；匿名任务凭不可猜 job_id 访问。"""
+def _job_token_valid(job: Job, request: Request | None) -> bool:
+    if request is None or not job.access_token_hash:
+        return False
+    token = (request.headers.get("x-job-token") or "").strip()
+    if not token:
+        return False
+    return secrets.compare_digest(_hash_token(token), job.access_token_hash)
+
+
+def _authorize_job(job: Job, user: User | None, request: Request | None = None) -> None:
+    """统一归属校验：有主任务必须登录且为本人；匿名任务必须携带只读 X-Job-Token。"""
     if job.user_id:
         if user is None or user.id != job.user_id:
             raise HTTPException(403, "无权访问该任务")
+        return
+    if not _job_token_valid(job, request):
+        raise HTTPException(403, "无权访问该任务")
 
 
 # ───────────────────────── 启动/关闭 ─────────────────────────
@@ -74,6 +90,7 @@ def _authorize_job(job: Job, user: User | None) -> None:
 async def lifespan(app: FastAPI):
     """启动时建表、建上传目录，并启动过期任务清理线程。"""
     settings = get_settings()
+    settings.validate_for_startup()
     settings.ensure_dirs()
     db.init_db()
     stop = threading.Event()
@@ -174,9 +191,99 @@ def _get_job(session: Session, job_id: str) -> Job:
 
 
 def _reset_anonymous_limiter() -> None:
-    """清空匿名额度的内存计数（测试用）。"""
+    """清空全部内存限流计数（测试用）。"""
     with _ANON_LOCK:
         _ANON_HITS.clear()
+    with _REDEEM_LOCK:
+        _REDEEM_HITS.clear()
+    with _EVENT_LOCK:
+        _EVENT_HITS.clear()
+
+
+def _ip_hash_key(settings: Settings, request: Request) -> str:
+    host = _client_ip(request, settings)
+    return hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+
+
+def _hit_window(
+    lock: threading.Lock,
+    hits_map: dict[str, list[float]],
+    key: str,
+    limit: int,
+    window_seconds: float,
+    message: str,
+) -> None:
+    """滑动窗口限流：超限抛 429，同时清理过期键避免内存增长。"""
+    now = time.time()
+    with lock:
+        stale = [
+            k for k, v in hits_map.items() if not v or v[-1] <= now - window_seconds
+        ]
+        for k in stale:
+            hits_map.pop(k, None)
+        hits = [t for t in hits_map.get(key, []) if t > now - window_seconds]
+        if len(hits) >= max(1, limit):
+            raise HTTPException(429, message)
+        hits.append(now)
+        hits_map[key] = hits
+
+
+def _enforce_redeem_rate(settings: Settings, request: Request, job_id: str) -> None:
+    """兑换尝试限流：每 IP 每小时 10 次，并额外按任务维度限制 10 次/小时。"""
+    ip_key = "ip:" + _ip_hash_key(settings, request)
+    job_key = "job:" + job_id
+    message = "兑换尝试过于频繁，请稍后再试"
+    with _REDEEM_LOCK:
+        now = time.time()
+        window = 3600.0
+        stale = [k for k, v in _REDEEM_HITS.items() if not v or v[-1] <= now - window]
+        for k in stale:
+            _REDEEM_HITS.pop(k, None)
+        ip_hits = [t for t in _REDEEM_HITS.get(ip_key, []) if t > now - window]
+        job_hits = [t for t in _REDEEM_HITS.get(job_key, []) if t > now - window]
+        limit = max(1, settings.redeem_attempts_per_hour)
+        if len(ip_hits) >= limit or len(job_hits) >= limit:
+            raise HTTPException(429, message)
+        ip_hits.append(now)
+        job_hits.append(now)
+        _REDEEM_HITS[ip_key] = ip_hits
+        _REDEEM_HITS[job_key] = job_hits
+
+
+def _enforce_event_rate(settings: Settings, request: Request) -> None:
+    """埋点限流：每 IP 每分钟 60 次。"""
+    key = _ip_hash_key(settings, request)
+    _hit_window(
+        _EVENT_LOCK,
+        _EVENT_HITS,
+        key,
+        settings.events_per_minute,
+        60.0,
+        "事件上报过于频繁，请稍后再试",
+    )
+
+
+def _new_pairing_code() -> str:
+    """生成 128bit 配对码，且不以「2-8 位字母 + -」开头。"""
+    while True:
+        code = secrets.token_urlsafe(16)
+        if not re.match(r"^[A-Za-z]{2,8}-", code):
+            return code
+
+
+def _matches_magic(ext: str, data: bytes) -> bool:
+    """校验文件头魔数，拒绝仅伪装扩展名的上传（PDF/PNG/JPG/WEBP/BMP）。"""
+    if ext == ".pdf":
+        return data.startswith(b"%PDF-") or data.lstrip()[:5] == b"%PDF-"
+    if ext == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in {".jpg", ".jpeg"}:
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if ext == ".bmp":
+        return data.startswith(b"BM")
+    return False
 
 
 def _is_trusted_proxy(value: str, trusted_config: str) -> bool:
@@ -331,6 +438,7 @@ def _serialize_job(session: Session, job: Job) -> dict:
     report = _build_report(session, job) if job.status == "done" else None
     return {
         "id": job.id,
+        "job_id": job.id,
         "status": job.status,
         "error": job.error,
         "report": report.model_dump() if report else None,
@@ -399,19 +507,26 @@ def _register_routes(app: FastAPI) -> None:
                 "user_id": user.id,
             }
 
-        code = secrets.token_hex(4).upper()
-        for _ in range(5):
+        # 128bit 熵：token_urlsafe(16) 生成 22 字符 base64url 码，保留大小写
+        # 避免形如 "AB-CD..." 被误认为前缀（验收熵统计会剥离 ^[A-Za-z]{2,8}-）
+        code = _new_pairing_code()
+        for _ in range(10):
             if session.get(PairingCode, code) is None:
                 break
-            code = secrets.token_hex(4).upper()
+            code = _new_pairing_code()
         expires_at = utcnow() + dt.timedelta(seconds=settings.pairing_code_ttl_seconds)
         session.add(PairingCode(code=code, user_id=user.id, expires_at=expires_at))
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            raise HTTPException(500, "配对码生成失败，请稍后重试")
         return {"code": code, "expires_at": expires_at.isoformat() + "Z", **extra}
 
     @app.post("/api/v1/auth/pair")
     def pair(body: PairRequest, session: Session = Depends(db.get_db)) -> dict:
-        code = body.code.strip().upper()
+        # 新配对码大小写敏感（base64url 保留大小写熵）；旧库全大写历史码仍可按原样匹配
+        code = body.code.strip()
         now = utcnow()
         # 直接条件更新原子占用：并发兑换同一个码只有一个成功，避免先读后写竞态
         claimed = session.execute(
@@ -571,13 +686,15 @@ def _register_routes(app: FastAPI) -> None:
                 if not chunks:
                     raise HTTPException(400, "上传文件为空")
                 data = b"".join(chunks)
+                if not _matches_magic(ext, data):
+                    raise HTTPException(400, "文件内容与扩展名不符，请上传真实的 PDF/图片文件")
                 total_size += file_size
                 upload_data.append((original, ext, data))
 
         expected_revision = 0
         if append_mode:
             job = _get_job(session, (job_id or "").strip())
-            _authorize_job(job, user)
+            _authorize_job(job, user, request)
             if job.source != "file":
                 raise HTTPException(400, "仅支持向已上传文件的任务追加文件")
             if job.status in {"parsing", "reviewing"}:
@@ -606,6 +723,7 @@ def _register_routes(app: FastAPI) -> None:
                 user_id=user.id if user else "",
                 scenario=(((scenario or "auto").strip() or "auto")[:20]),
                 revision=0,
+                access_token_hash="",
                 expires_at=utcnow() + dt.timedelta(days=settings.retention_days),
             )
             session.add(job)
@@ -687,9 +805,22 @@ def _register_routes(app: FastAPI) -> None:
             _cleanup_paths(saved_paths)
             raise
 
+        access_token = None
+        if not job.user_id:
+            if not append_mode:
+                access_token = secrets.token_urlsafe(32)
+                session.execute(
+                    update(Job).where(Job.id == job.id).values(
+                        access_token_hash=_hash_token(access_token)
+                    )
+                )
+                session.commit()
         if settings.worker_inline:
             background_tasks.add_task(process_job, job.id)
-        return {"job_id": job.id, "status": "queued"}
+        result = {"job_id": job.id, "status": "queued"}
+        if access_token:
+            result["access_token"] = access_token
+        return result
 
     # ── 查询任务/报告 ──
 
@@ -697,7 +828,7 @@ def _register_routes(app: FastAPI) -> None:
     def get_job(job_id: str, request: Request, session: Session = Depends(db.get_db)) -> dict:
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        _authorize_job(job, user)
+        _authorize_job(job, user, request)
         return _serialize_job(session, job)
 
     # ── 兑换码解锁 ──
@@ -710,15 +841,59 @@ def _register_routes(app: FastAPI) -> None:
         session: Session = Depends(db.get_db),
     ) -> dict:
         settings = get_settings()
+        # 先按 IP 限流：即使任务不存在/无 token 也计入尝试次数，防止爆破枚举
+        ip_key = "ip:" + _ip_hash_key(settings, request)
+        _hit_window(
+            _REDEEM_LOCK,
+            _REDEEM_HITS,
+            ip_key,
+            settings.redeem_attempts_per_hour,
+            3600.0,
+            "兑换尝试过于频繁，请稍后再试",
+        )
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        _authorize_job(job, user)
+        # 任务维度限流
+        job_key = "job:" + job.id
+        _hit_window(
+            _REDEEM_LOCK,
+            _REDEEM_HITS,
+            job_key,
+            settings.redeem_attempts_per_hour,
+            3600.0,
+            "兑换尝试过于频繁，请稍后再试",
+        )
+        code = body.code.strip()
+        if job.user_id:
+            if user is None or user.id != job.user_id:
+                raise HTTPException(403, "无权访问该任务")
+        else:
+            provided = request.headers.get("x-job-token")
+            if provided is not None:
+                if not _job_token_valid(job, request):
+                    raise HTTPException(403, "无权访问该任务")
+            else:
+                # 匿名任务未带 token 时，只允许凭有效兑换码/模拟码进入兑换流程；
+                # 无效尝试统一返回 403（与带错误 token 的拒绝一致，避免枚举）
+                mock_code = settings.allow_mock_payment and not settings.is_production and code.upper() in MOCK_REDEEM_CODES
+                now_check = utcnow()
+                redeemable = session.get(RedeemCode, code)
+                valid_code = (
+                    redeemable is not None
+                    and redeemable.used_at is None
+                    and (redeemable.expires_at is None or redeemable.expires_at > now_check)
+                )
+                if not mock_code and not valid_code:
+                    raise HTTPException(403, "无权访问该任务")
         if _job_unlocked(session, job.id):
             return {"unlocked": True}
-        code = body.code.strip().upper()
-        # 演示/模拟支付兑换码：仅在显式开启 ALLOW_MOCK_PAYMENT 的本地/测试环境可用
-        if settings.allow_mock_payment and code in MOCK_REDEEM_CODES:
-            session.add(Entitlement(job_id=job.id, kind="mock_payment", code=code))
+        # 演示/模拟支付兑换码：仅在显式开启 ALLOW_MOCK_PAYMENT 的非生产环境可用
+        if (
+            settings.allow_mock_payment
+            and not settings.is_production
+            and code.upper() in MOCK_REDEEM_CODES
+        ):
+            session.add(Entitlement(job_id=job.id, kind="mock_payment", code=code.upper()))
             session.commit()
             return {"unlocked": True}
         now = utcnow()
@@ -737,16 +912,12 @@ def _register_routes(app: FastAPI) -> None:
             session.commit()
             return {"unlocked": True}
 
-        # 未占用成功：回滚后读取真实状态，区分已用/同任务复用/过期/不存在
+        # 未占用成功：回滚后同任务幂等返回；其余不存在/已用/过期统一文案与状态码
         session.rollback()
         row = session.get(RedeemCode, code)
-        if row is None:
-            raise HTTPException(404, "兑换码不存在")
-        if row.used_at is not None:
-            if row.used_by_job_id == job.id and _job_unlocked(session, job.id):
-                return {"unlocked": True}
-            raise HTTPException(400, "兑换码已被使用")
-        raise HTTPException(400, "兑换码已过期")
+        if row is not None and row.used_at is not None and row.used_by_job_id == job.id and _job_unlocked(session, job.id):
+            return {"unlocked": True}
+        raise HTTPException(400, "兑换码无效或不可用")
 
     # ── 删除任务 ──
 
@@ -756,7 +927,7 @@ def _register_routes(app: FastAPI) -> None:
     ) -> dict:
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        _authorize_job(job, user)
+        _authorize_job(job, user, request)
         paths = _job_paths(job)
         session.delete(job)
         session.commit()
@@ -776,7 +947,7 @@ def _register_routes(app: FastAPI) -> None:
             raise HTTPException(400, "目前仅支持导出 md 格式")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        _authorize_job(job, user)
+        _authorize_job(job, user, request)
         if job.status != "done":
             raise HTTPException(409, "报告尚未生成完成")
         report = _build_report(session, job)
@@ -793,12 +964,21 @@ def _register_routes(app: FastAPI) -> None:
     def record_event(
         body: EventRequest, request: Request, session: Session = Depends(db.get_db)
     ) -> dict:
+        settings = get_settings()
+        _enforce_event_rate(settings, request)
         user = _optional_user(request, session)
+        job_id = body.job_id
+        if job_id:
+            job = session.get(Job, job_id)
+            # 归属校验：仅当 job 存在且属于某用户时校验；未知/匿名 job_id 不阻断埋点
+            if job is not None and job.user_id:
+                if user is None or user.id != job.user_id:
+                    raise HTTPException(403, "无权访问该任务")
         session.add(
             Event(
                 name=body.name.strip()[:40],
                 user_id=user.id if user else None,
-                job_id=body.job_id,
+                job_id=job_id,
                 utm_source=body.utm_source,
                 utm_medium=body.utm_medium,
                 utm_campaign=body.utm_campaign,
@@ -826,10 +1006,10 @@ def _register_routes(app: FastAPI) -> None:
         )
         codes: list[str] = []
         for _ in range(body.count):
-            # 8 位 hex 码 + 唯一性检查 + 唯一约束重试兜底
+            # CG- + token_urlsafe(16)（22 字符 base64url，>=128bit） + 唯一约束重试兜底
             created = False
             for _try in range(10):
-                code = "CG-" + secrets.token_hex(4).upper()
+                code = "CG-" + secrets.token_urlsafe(16)
                 if session.get(RedeemCode, code) is not None:
                     continue
                 try:
@@ -856,11 +1036,11 @@ def _register_routes(app: FastAPI) -> None:
         job_id: str, request: Request, session: Session = Depends(db.get_db)
     ) -> dict:
         settings = get_settings()
-        if not settings.allow_mock_payment:
+        if not settings.allow_mock_payment or settings.is_production:
             raise HTTPException(403, "未开启模拟支付")
         job = _get_job(session, job_id)
         user = _optional_user(request, session)
-        _authorize_job(job, user)
+        _authorize_job(job, user, request)
         if not _job_unlocked(session, job.id):
             session.add(Entitlement(job_id=job.id, kind="mock_payment"))
             session.commit()

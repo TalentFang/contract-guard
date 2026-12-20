@@ -3,17 +3,23 @@
 name: contract-guard
 
 x-app-env: &app-env
-  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-contract}:${POSTGRES_PASSWORD:-contract-change-me}@postgres:5432/${POSTGRES_DB:-contract_guard}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-contract}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-contract_guard}
   UPLOAD_DIR: /data/uploads
   WORKER_INLINE: "false"
   RETENTION_DAYS: ${RETENTION_DAYS:-7}
-  # 默认留空：未配置 ADMIN_TOKEN 时管理接口返回 503；生产请在 .env 设置随机长串
+  ENV: ${ENV:-production}
+  # 生产环境必须设置 >=32 位随机长串（启动自检会拒绝弱配置）
   ADMIN_TOKEN: ${ADMIN_TOKEN:-}
-  # 默认关闭模拟支付；本地演示可在 .env 显式设为 true
+  # 默认关闭模拟支付；生产环境禁止开启（启动自检会拒绝 true）
   ALLOW_MOCK_PAYMENT: ${ALLOW_MOCK_PAYMENT:-false}
   LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+  LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+  LLM_SESSION_ID: ${LLM_SESSION_ID:-}
+  PAIRING_CODE_TTL_SECONDS: ${PAIRING_CODE_TTL_SECONDS:-600}
+  REDEEM_ATTEMPTS_PER_HOUR: ${REDEEM_ATTEMPTS_PER_HOUR:-10}
+  EVENTS_PER_MINUTE: ${EVENTS_PER_MINUTE:-60}
   VLM_BASE_URL: ${VLM_BASE_URL:-}
   VLM_API_KEY: ${VLM_API_KEY:-}
   VLM_MODEL: ${VLM_MODEL:-qwen-vl-plus}
@@ -42,7 +48,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-contract}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-contract-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-contract_guard}
     volumes:
       - pgdata:/var/lib/postgresql/data

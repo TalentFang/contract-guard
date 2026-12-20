@@ -222,8 +222,10 @@ def test_end_to_end_with_llm_supplement(client, settings_env, rental_payload, mo
         "/api/v1/jobs",
         data={"text_payload": json.dumps(rental_payload, ensure_ascii=False)},
     )
-    job_id = resp.json()["job_id"]
-    data = client.get(f"/api/v1/jobs/{job_id}").json()
+    created = resp.json()
+    job_id = created["job_id"]
+    headers = {"X-Job-Token": created["access_token"]}
+    data = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
     assert data["status"] == "done"
     report = data["report"]
     titles = " ".join(r["title"] for r in report["risks"])

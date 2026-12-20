@@ -76,6 +76,8 @@ class Job(Base):
     degrade_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
     delete_token: Mapped[str] = mapped_column(String(64), default=new_delete_token)
+    # 匿名任务只读访问令牌（仅存 SHA-256 摘要）；查询/导出/追加/删除需在 X-Job-Token 头携带
+    access_token_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     page_count: Mapped[int] = mapped_column(Integer, default=0)
     # 追加上传/重跑的版本号：条件更新防止并发覆盖旧结果
     revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -140,7 +142,7 @@ class PairingCode(Base):
 
     __tablename__ = "pairing_codes"
 
-    code: Mapped[str] = mapped_column(String(16), primary_key=True)
+    code: Mapped[str] = mapped_column(String(32), primary_key=True)
     user_id: Mapped[str] = mapped_column(
         String(32), ForeignKey("users.id", ondelete="CASCADE"), index=True
     )

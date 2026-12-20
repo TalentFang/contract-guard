@@ -73,6 +73,7 @@ curl http://127.0.0.1:8000/api/v1/health
 - `CORS_ORIGINS` 默认只允许本地前端地址；配置为 `*` 不会放开跨域，浏览器扩展来源由内置正则单独放行。
 - `ADMIN_TOKEN` 默认留空，此时管理接口返回 503；生产务必设置随机长串（如 `openssl rand -hex 24`）。
 - 真实客户端 IP：API 默认关闭 uvicorn proxy headers，由应用按 `TRUSTED_PROXIES`（默认 `172.16.0.0/12,127.0.0.1,::1`）校验直连来源是否为受信反代；仅受信来源才从右到左解析 `X-Forwarded-For` 取真实客户端 IP，用于匿名限流。非受信直连忽略 XFF。
+- 接口限流（兑换码每 IP 每小时 10 次、`/events` 每 IP 每分钟 60 次、匿名任务等）当前使用**进程内内存计数**。因此生产必须保持 API 单进程单 worker（Dockerfile 已固定 `--workers 1`，docker-compose 只运行一个 `api` 容器；`worker` 容器只轮询任务表、不提供 HTTP 接口，不影响限流）。若横向扩容 API 到多 worker 或多副本，必须改用共享存储（如 Redis）或由边缘网关做全局限流，否则各进程额度独立、限流会被放大。
 - 数据库轻量迁移：启动时 `init_db` 会检查旧库 `jobs` 表，缺失 `revision` 列时自动执行 `ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`（幂等，兼容 api/worker 并发启动）。
 
 ## 主要接口（base: `/api/v1`）
@@ -83,10 +84,10 @@ curl http://127.0.0.1:8000/api/v1/health
 | POST | `/auth/pair-code` | 生成一次性配对码：匿名首次返回 `{code, expires_at, token, user_id}`；已带 Bearer 时沿用同用户并返回新的有效 `token`（旧 token 继续有效），兼容 Web 端二次点击 |
 | POST | `/auth/pair` | 扩展用配对码换 Bearer token，返回 `{token, user_id}`（与 web token 同用户，共享该用户任务权限） |
 | POST | `/auth/wx-login` | 小程序登录 `{code}`；未配置 `WX_APPID/WX_SECRET` 时仅 `DEV_AUTH_ENABLED=true` 才走 dev 回落，否则 503 |
-| POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP，分块读取并实时校验单文件/累计大小）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，单块 ≤`MAX_BLOCK_CHARS`(50000) 且总量 ≤`MAX_TEXT_CHARS`(200000) 字符）；可选 `scenario`；受限流/配额与文件大小/数量上限 |
+| POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP，分块读取并实时校验单文件/累计大小）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，单块 ≤`MAX_BLOCK_CHARS`(50000) 且总量 ≤`MAX_TEXT_CHARS`(200000) 字符）；可选 `scenario`；受限流/配额与文件大小/数量上限。匿名创建响应返回 `access_token`，后续 `/jobs/{id}` 查询/报告、导出、兑换、删除须携带 `X-Job-Token` 请求头（缺失或错误 403）；登录用户可用 Bearer token |
 | POST | `/jobs`（带 `formData job_id`） | **小程序逐张上传**：第 1 张不带 `job_id`，第 2 张起带 `job_id` + `file`，合并进同一任务并重新处理（清除旧报告）；追加时不可再传 `text_payload`；仅文件类任务、处理中（parsing/reviewing）返回 409、随机唯一文件名、累计文件数与总大小受限 |
-| GET | `/jobs/{id}` | 任务状态与报告；未解锁时仅返回 1 条完整风险（优先高风险），其余 `locked:true` 且 `quote/reason/fix` 为空 |
-| POST | `/jobs/{id}/redeem` | 兑换码解锁 `{code}`；仅 `ALLOW_MOCK_PAYMENT=true` 时接受精确的 `MOCK-PAY`/`MOCK-UNLOCK`/`CG-MOCK` 演示码；真实兑换码原子占用防并发双花 |
+| GET | `/jobs/{id}` | 任务状态与报告；未解锁时仅返回 1 条完整风险（优先高风险），其余 `locked:true` 且 `quote/reason/fix` 为空；匿名任务须带 `X-Job-Token` |
+| POST | `/jobs/{id}/redeem` | 兑换码解锁 `{code}`；每 IP 每小时 10 次尝试（按 IP 与任务维度限制，超限 429），错误统一文案不区分不存在/已用/过期；仅 `ALLOW_MOCK_PAYMENT=true` 时接受精确的 `MOCK-PAY`/`MOCK-UNLOCK`/`CG-MOCK` 演示码；真实兑换码原子占用防并发双花 |
 | POST | `/jobs/{id}/mock-pay` | 模拟支付解锁（仅 `ALLOW_MOCK_PAYMENT=true`） |
 | DELETE | `/jobs/{id}` | 一键删除任务：数据库记录 + 报告/权益/兑换码关联 + 上传文件 |
 | GET | `/jobs/{id}/export?format=md` | 导出 Markdown（遵守锁定规则，未解锁不泄露锁定原文） |

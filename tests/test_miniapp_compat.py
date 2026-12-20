@@ -30,14 +30,22 @@ def _pdf_bytes(tmp_path: Path, name: str, pages_text: list[str]) -> bytes:
     return path.read_bytes()
 
 
-def _create_text_job(client, payload, headers=None) -> str:
+def _create_text_job_created(client, payload, headers=None) -> dict:
     resp = client.post(
         "/api/v1/jobs",
         data={"text_payload": json.dumps(payload, ensure_ascii=False)},
         headers=headers or {},
     )
     assert resp.status_code == 202, resp.text
-    return resp.json()["job_id"]
+    return resp.json()
+
+
+def _create_text_job(client, payload, headers=None) -> str:
+    return _create_text_job_created(client, payload, headers)["job_id"]
+
+
+def _job_headers(created: dict) -> dict:
+    return {"X-Job-Token": created["access_token"]}
 
 
 @pytest.mark.parametrize(
@@ -100,18 +108,21 @@ def test_append_upload_merges_into_same_job(client, tmp_path):
         files=[("file", ("p1.pdf", pdf1, "application/pdf"))],
     )
     assert first.status_code == 202, first.text
-    job_id = first.json()["job_id"]
+    created = first.json()
+    job_id = created["job_id"]
+    headers = _job_headers(created)
 
     # 第二张起带 job_id 追加，合并进同一个 job 并重新处理
     second = client.post(
         "/api/v1/jobs",
         data={"job_id": job_id},
         files=[("file", ("p2.pdf", pdf2, "application/pdf"))],
+        headers=headers,
     )
     assert second.status_code == 202, second.text
     assert second.json()["job_id"] == job_id
 
-    data = client.get(f"/api/v1/jobs/{job_id}").json()
+    data = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
     assert data["status"] == "done", data
     report = data["report"]
     assert report["summary"]["total_risks"] >= 3
@@ -132,6 +143,7 @@ def test_append_upload_merges_into_same_job(client, tmp_path):
             "/api/v1/jobs",
             data={"job_id": job_id},
             files=[],
+            headers=headers,
         ).status_code
         == 400
     )
@@ -140,6 +152,7 @@ def test_append_upload_merges_into_same_job(client, tmp_path):
             "/api/v1/jobs",
             data={"job_id": job_id, "text_payload": json.dumps({"blocks": [{"page_no": 1, "text": "x"}]})},
             files=[("file", ("p3.pdf", pdf1, "application/pdf"))],
+            headers=headers,
         ).status_code
         == 400
     )
@@ -196,33 +209,43 @@ def test_append_upload_ownership_with_bearer_token(client, tmp_path, rental_payl
 
 def test_mock_redeem_codes_and_switch(client, settings_env, rental_payload):
     for code in ["MOCK-PAY", "mock-unlock", "CG-MOCK"]:
-        job_id = _create_text_job(client, rental_payload)
-        resp = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": code})
+        created = _create_text_job_created(client, rental_payload)
+        job_id, headers = created["job_id"], _job_headers(created)
+        resp = client.post(
+            f"/api/v1/jobs/{job_id}/redeem", json={"code": code}, headers=headers
+        )
         assert resp.status_code == 200 and resp.json() == {"unlocked": True}, (code, resp.text)
-        report = client.get(f"/api/v1/jobs/{job_id}").json()["report"]
+        report = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["report"]
         assert report["unlocked"] is True
 
-    # 只认精确演示码，任意 MOCK-XXXX 不再放行
-    job_id = _create_text_job(client, rental_payload)
-    assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-ABCD"}).status_code == 404
+    # 只认精确演示码，任意 MOCK-XXXX 不再放行（统一错误文案）
+    created = _create_text_job_created(client, rental_payload)
+    job_id, headers = created["job_id"], _job_headers(created)
+    bad = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-ABCD"}, headers=headers)
+    assert bad.status_code == 400
 
     # 关闭模拟支付后：MOCK 系列失效，/mock-pay 返回 403
     settings_env.allow_mock_payment = False
-    job_id = _create_text_job(client, rental_payload)
-    assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"}).status_code == 404
-    assert client.post(f"/api/v1/jobs/{job_id}/mock-pay").status_code == 403
+    created = _create_text_job_created(client, rental_payload)
+    job_id, headers = created["job_id"], _job_headers(created)
+    bad_disabled = client.post(
+        f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"}, headers=headers
+    )
+    assert bad_disabled.status_code == 400
+    assert client.post(f"/api/v1/jobs/{job_id}/mock-pay", headers=headers).status_code == 403
 
 
 def test_worker_run_once_processes_queued_job(client, settings_env, rental_payload):
     from app import worker
 
     settings_env.worker_inline = False
-    job_id = _create_text_job(client, rental_payload)
+    created = _create_text_job_created(client, rental_payload)
+    job_id, headers = created["job_id"], _job_headers(created)
     # 非内联模式：任务停留在 queued，等待 worker 领取
-    assert client.get(f"/api/v1/jobs/{job_id}").json()["status"] == "queued"
+    assert client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["status"] == "queued"
 
     assert worker.run_once(settings_env) is True
-    data = client.get(f"/api/v1/jobs/{job_id}").json()
+    data = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
     assert data["status"] == "done", data
 
     # 无任务可做时返回 False
@@ -233,10 +256,11 @@ def test_worker_run_forever_once(client, settings_env, rental_payload):
     from app import worker
 
     settings_env.worker_inline = False
-    job_id = _create_text_job(client, rental_payload)
+    created = _create_text_job_created(client, rental_payload)
+    job_id, headers = created["job_id"], _job_headers(created)
     processed = worker.run_forever(settings_env, once=True)
     assert processed == 1
-    assert client.get(f"/api/v1/jobs/{job_id}").json()["status"] == "done"
+    assert client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["status"] == "done"
 
 
 def test_fixture_contracts_end_to_end(client):
@@ -247,8 +271,9 @@ def test_fixture_contracts_end_to_end(client):
     }
     for filename, (expected_rules, scenario) in cases.items():
         text = (FIXTURES / filename).read_text(encoding="utf-8")
-        job_id = _create_text_job(client, {"blocks": [{"page_no": 1, "text": text}], "filename": filename})
-        data = client.get(f"/api/v1/jobs/{job_id}").json()
+        created = _create_text_job_created(client, {"blocks": [{"page_no": 1, "text": text}], "filename": filename})
+        job_id, headers = created["job_id"], _job_headers(created)
+        data = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
         assert data["status"] == "done", (filename, data)
         from app import db
         from app.models import Job
@@ -258,8 +283,8 @@ def test_fixture_contracts_end_to_end(client):
             assert job.scenario == scenario
             assert job.engine_mode == "rule-only"
         # 解锁后检查命中的规则 id 集合
-        assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"}).status_code == 200
-        report = client.get(f"/api/v1/jobs/{job_id}").json()["report"]
+        assert client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": "MOCK-PAY"}, headers=headers).status_code == 200
+        report = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["report"]
         assert report["unlocked"] is True
         titles = " ".join(r["title"] for r in report["risks"])
         assert report["summary"]["total_risks"] >= len(expected_rules)

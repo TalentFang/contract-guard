@@ -18,6 +18,10 @@ def _create_text_job(client, payload) -> dict:
     return resp.json()
 
 
+def _job_headers(created: dict) -> dict:
+    return {"X-Job-Token": created["access_token"]}
+
+
 def test_health(client):
     resp = client.get("/api/v1/health")
     assert resp.status_code == 200
@@ -28,9 +32,10 @@ def test_text_job_flow_locked_then_redeem_and_export(client, settings_env, renta
     created = _create_text_job(client, rental_payload)
     assert created["status"] == "queued"
     job_id = created["job_id"]
+    headers = _job_headers(created)
 
     # BackgroundTasks 在 TestClient 中同步执行完毕
-    resp = client.get(f"/api/v1/jobs/{job_id}")
+    resp = client.get(f"/api/v1/jobs/{job_id}", headers=headers)
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "done", data
@@ -67,7 +72,7 @@ def test_text_job_flow_locked_then_redeem_and_export(client, settings_env, renta
         assert job.scenario == "租房"
 
     # 未解锁时导出不泄露锁定条目原文
-    md_resp = client.get(f"/api/v1/jobs/{job_id}/export")
+    md_resp = client.get(f"/api/v1/jobs/{job_id}/export", headers=headers)
     assert md_resp.status_code == 200
     md = md_resp.text
     assert "付费解锁后查看原文" in md
@@ -88,43 +93,57 @@ def test_text_job_flow_locked_then_redeem_and_export(client, settings_env, renta
     assert denied.status_code == 401
 
     # 兑换码解锁
-    red = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": codes[0].lower()})
+    red = client.post(
+        f"/api/v1/jobs/{job_id}/redeem", json={"code": codes[0]}, headers=headers
+    )
     assert red.status_code == 200 and red.json() == {"unlocked": True}
 
     # 重复兑换同一任务保持解锁；兑换码不能用于其他任务
-    red_again = client.post(f"/api/v1/jobs/{job_id}/redeem", json={"code": codes[0]})
+    red_again = client.post(
+        f"/api/v1/jobs/{job_id}/redeem", json={"code": codes[0]}, headers=headers
+    )
     assert red_again.json() == {"unlocked": True}
 
     second = _create_text_job(client, rental_payload)
-    used = client.post(f"/api/v1/jobs/{second['job_id']}/redeem", json={"code": codes[0]})
+    used = client.post(
+        f"/api/v1/jobs/{second['job_id']}/redeem",
+        json={"code": codes[0]},
+        headers=_job_headers(second),
+    )
     assert used.status_code == 400
 
     # 解锁后全文可见
-    unlocked = client.get(f"/api/v1/jobs/{job_id}").json()["report"]
+    unlocked = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["report"]
     assert unlocked["unlocked"] is True
     assert all(not r["locked"] for r in unlocked["risks"])
     assert all(r["quote"] and r["reason"] and r["fix"] for r in unlocked["risks"])
-    assert "押金不予退还" in client.get(f"/api/v1/jobs/{job_id}/export").text
+    assert "押金不予退还" in client.get(f"/api/v1/jobs/{job_id}/export", headers=headers).text
 
     # 无效兑换码
-    bad = client.post(f"/api/v1/jobs/{second['job_id']}/redeem", json={"code": "NOPE-0000"})
-    assert bad.status_code == 404
+    bad = client.post(
+        f"/api/v1/jobs/{second['job_id']}/redeem",
+        json={"code": "NOPE-0000"},
+        headers=_job_headers(second),
+    )
+    assert bad.status_code == 400
 
 
 def test_mock_pay_unlocks(client, rental_payload):
-    job_id = _create_text_job(client, rental_payload)["job_id"]
-    resp = client.post(f"/api/v1/jobs/{job_id}/mock-pay")
+    created = _create_text_job(client, rental_payload)
+    job_id, headers = created["job_id"], _job_headers(created)
+    resp = client.post(f"/api/v1/jobs/{job_id}/mock-pay", headers=headers)
     assert resp.status_code == 200 and resp.json() == {"unlocked": True}
-    report = client.get(f"/api/v1/jobs/{job_id}").json()["report"]
+    report = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["report"]
     assert report["unlocked"] is True
 
 
 def test_delete_job_removes_rows(client, settings_env, rental_payload):
-    job_id = _create_text_job(client, rental_payload)["job_id"]
-    resp = client.delete(f"/api/v1/jobs/{job_id}")
+    created = _create_text_job(client, rental_payload)
+    job_id, headers = created["job_id"], _job_headers(created)
+    resp = client.delete(f"/api/v1/jobs/{job_id}", headers=headers)
     assert resp.status_code == 200 and resp.json() == {"deleted": True}
-    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
-    assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 404
+    assert client.get(f"/api/v1/jobs/{job_id}", headers=headers).status_code == 404
+    assert client.delete(f"/api/v1/jobs/{job_id}", headers=headers).status_code == 404
 
 
 def test_pair_code_and_pair(client):
@@ -135,7 +154,7 @@ def test_pair_code_and_pair(client):
     assert body["code"] and body["token"] and body["user_id"]
 
     # 扩展用配对码换 token
-    paired = client.post("/api/v1/auth/pair", json={"code": body["code"].lower()})
+    paired = client.post("/api/v1/auth/pair", json={"code": body["code"]})
     assert paired.status_code == 200
     pair_body = paired.json()
     assert pair_body["token"] and pair_body["user_id"] == body["user_id"]
@@ -330,8 +349,9 @@ def test_pdf_upload_multi_file_flow(client, settings_env, tmp_path):
             ],
         )
     assert resp.status_code == 202, resp.text
-    job_id = resp.json()["job_id"]
-    data = client.get(f"/api/v1/jobs/{job_id}").json()
+    created = resp.json()
+    job_id, headers = created["job_id"], _job_headers(created)
+    data = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
     assert data["status"] == "done", data
     assert data["report"]["summary"]["total_risks"] >= 3
     from app import db
@@ -346,7 +366,7 @@ def test_pdf_upload_multi_file_flow(client, settings_env, tmp_path):
         paths = list(saved)
 
     # 删除任务同时删除上传文件
-    assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 200
+    assert client.delete(f"/api/v1/jobs/{job_id}", headers=headers).status_code == 200
     assert all(not os.path.exists(p) for p in paths)
 
 

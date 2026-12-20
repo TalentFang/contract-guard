@@ -10,6 +10,16 @@ from pathlib import Path
 import pytest
 
 
+def _create_text_job_created(client, payload, headers=None):
+    resp = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(payload, ensure_ascii=False)},
+        headers=headers or {},
+    )
+    assert resp.status_code == 202, resp.text
+    return resp.json()
+
+
 def _create_text_job(client, payload, headers=None, expect=202):
     resp = client.post(
         "/api/v1/jobs",
@@ -18,6 +28,10 @@ def _create_text_job(client, payload, headers=None, expect=202):
     )
     assert resp.status_code == expect, resp.text
     return resp.json()["job_id"] if expect == 202 else resp
+
+
+def _job_headers(created: dict) -> dict:
+    return {"X-Job-Token": created["access_token"]}
 
 
 def _login(client, code: str) -> dict:
@@ -135,21 +149,22 @@ def test_admin_code_format_and_collision_retry(client, settings_env, monkeypatch
 
     # 预置冲突码，第一次生成会撞上并重试
     with db.get_session_factory()() as session:
-        session.add(RedeemCode(code="CG-AAAAAAAA"))
+        session.add(RedeemCode(code="CG-AAAAAAAAAAAAAAAAAAAAAA"))
         session.commit()
 
-    seq = iter(["AAAAAAAA", "BBBBBBBB", "CCCCCCCC", "DDDDDDDD"])
-    monkeypatch.setattr(main_mod.secrets, "token_hex", lambda n: next(seq))
+    seq = iter(["AAAAAAAAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBBBBBBBB", "CCCCCCCCCCCCCCCCCCCCCC", "DDDDDDDDDDDDDDDDDDDDDD"])
+    monkeypatch.setattr(main_mod.secrets, "token_urlsafe", lambda n: next(seq))
     resp = client.post(
         "/api/v1/admin/redeem-codes",
         json={"count": 2},
         headers={"X-Admin-Token": "test-admin"},
     )
     assert resp.status_code == 200, resp.text
-    codes = resp.json()["codes"] == ["CG-BBBBBBBB", "CG-CCCCCCCC"]
-    assert codes
-    for code in resp.json()["codes"]:
-        assert len(code) == 11 and code.startswith("CG-")
+    codes = resp.json()["codes"]
+    assert codes == ["CG-BBBBBBBBBBBBBBBBBBBBBB", "CG-CCCCCCCCCCCCCCCCCCCCCC"]
+    for code in codes:
+        assert len(code) == 25 and code.startswith("CG-")
+        assert len(code.removeprefix("CG-")) >= 16
 
 
 # ── 限流 / 配额 / 上传上限 ─────────────────────────────────────────────
@@ -201,7 +216,8 @@ def test_upload_file_count_and_total_size_limits(client, settings_env, tmp_path)
         ],
     )
     assert resp.status_code == 202, resp.text
-    job_id = resp.json()["job_id"]
+    created = resp.json()
+    job_id, job_headers = created["job_id"], _job_headers(created)
 
     # 第三次上传（新任务）超过单次文件数上限
     too_many = client.post(
@@ -215,6 +231,7 @@ def test_upload_file_count_and_total_size_limits(client, settings_env, tmp_path)
         "/api/v1/jobs",
         data={"job_id": job_id},
         files=[("file", ("c.pdf", pdf, "application/pdf"))],
+        headers=job_headers,
     )
     assert over_append.status_code == 400
 
@@ -226,12 +243,14 @@ def test_upload_file_count_and_total_size_limits(client, settings_env, tmp_path)
         "/api/v1/jobs", files=[("file", ("big1.pdf", big1, "application/pdf"))]
     )
     assert created.status_code == 202, created.text
-    big_job = created.json()["job_id"]
+    big_created = created.json()
+    big_job, big_headers = big_created["job_id"], _job_headers(big_created)
     files_before = len(list(Path(settings_env.upload_dir).iterdir()))
     over_size = client.post(
         "/api/v1/jobs",
         data={"job_id": big_job},
         files=[("file", ("big2.pdf", big2, "application/pdf"))],
+        headers=big_headers,
     )
     assert over_size.status_code == 400
     assert len(list(Path(settings_env.upload_dir).iterdir())) == files_before
@@ -245,14 +264,19 @@ def test_append_rejected_for_text_job_and_busy_status(client, settings_env, tmp_
     from app.models import Job, utcnow
 
     pdf = _make_pdf_bytes(tmp_path, "c.pdf", ["第一条 押金5000元，租赁期满后押金不予退还。"])
-    text_job = _create_text_job(client, rental_payload)
+    import hashlib
+
+    text_created = _create_text_job_created(client, rental_payload)
+    text_job = text_created["job_id"]
     resp = client.post(
         "/api/v1/jobs",
         data={"job_id": text_job},
         files=[("file", ("c.pdf", pdf, "application/pdf"))],
+        headers=_job_headers(text_created),
     )
     assert resp.status_code == 400
 
+    busy_token = "busy-token"
     for status in ["parsing", "reviewing"]:
         with db.get_session_factory()() as session:
             job = Job(
@@ -262,6 +286,7 @@ def test_append_rejected_for_text_job_and_busy_status(client, settings_env, tmp_
                 filename="x.pdf",
                 status=status,
                 revision=0,
+                access_token_hash=hashlib.sha256(busy_token.encode()).hexdigest(),
                 expires_at=utcnow() + dt.timedelta(days=1),
             )
             session.add(job)
@@ -271,6 +296,7 @@ def test_append_rejected_for_text_job_and_busy_status(client, settings_env, tmp_
             "/api/v1/jobs",
             data={"job_id": job_id},
             files=[("file", ("c.pdf", pdf, "application/pdf"))],
+            headers={"X-Job-Token": busy_token},
         )
         assert resp.status_code == 409
 
@@ -282,13 +308,15 @@ def test_append_uses_unique_filenames_and_increments_revision(client, settings_e
         "/api/v1/jobs", files=[("file", ("same.pdf", pdf, "application/pdf"))]
     )
     assert created.status_code == 202
-    job_id = created.json()["job_id"]
+    created_body = created.json()
+    job_id, job_headers = created_body["job_id"], _job_headers(created_body)
 
     for _ in range(2):
         resp = client.post(
             "/api/v1/jobs",
             data={"job_id": job_id},
             files=[("file", ("same.pdf", pdf, "application/pdf"))],
+            headers=job_headers,
         )
         assert resp.status_code == 202, resp.text
 
@@ -353,22 +381,32 @@ def test_redeem_code_concurrent_single_use(client, rental_payload):
     code = client.post(
         "/api/v1/admin/redeem-codes", json={"count": 1}, headers=settings_env_headers
     ).json()["codes"][0]
-    job_a = _create_text_job(client, rental_payload)
-    job_b = _create_text_job(client, rental_payload)
+    created_a = _create_text_job_created(client, rental_payload)
+    created_b = _create_text_job_created(client, rental_payload)
+    job_a, headers_a = created_a["job_id"], _job_headers(created_a)
+    job_b, headers_b = created_b["job_id"], _job_headers(created_b)
 
     # 分别对两个任务并发兑换同一个码
     def redeem_a():
-        return client.post(f"/api/v1/jobs/{job_a}/redeem", json={"code": code}).status_code
+        return client.post(
+            f"/api/v1/jobs/{job_a}/redeem", json={"code": code}, headers=headers_a
+        ).status_code
 
     def redeem_b():
-        return client.post(f"/api/v1/jobs/{job_b}/redeem", json={"code": code}).status_code
+        return client.post(
+            f"/api/v1/jobs/{job_b}/redeem", json={"code": code}, headers=headers_b
+        ).status_code
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fa = pool.submit(redeem_a)
         fb = pool.submit(redeem_b)
         statuses = [fa.result(), fb.result()]
     assert sorted(statuses) == [200, 400]
-    unlocked = [job for job in (job_a, job_b) if client.get(f"/api/v1/jobs/{job}").json()["report"]["unlocked"]]
+    unlocked = [
+        job
+        for job, hdrs in ((job_a, headers_a), (job_b, headers_b))
+        if client.get(f"/api/v1/jobs/{job}", headers=hdrs).json()["report"]["unlocked"]
+    ]
     assert len(unlocked) == 1
 
 
@@ -421,7 +459,7 @@ def test_pair_code_token_and_paired_token_share_user_jobs(client, rental_payload
     web_job = _create_text_job(client, rental_payload, headers=web_headers)
 
     # 扩展配对换取 extension token，同用户
-    paired = client.post("/api/v1/auth/pair", json={"code": pc["code"].lower()})
+    paired = client.post("/api/v1/auth/pair", json={"code": pc["code"]})
     assert paired.status_code == 200
     paired_body = paired.json()
     assert paired_body["user_id"] == pc["user_id"]
@@ -595,11 +633,13 @@ def test_anonymous_append_counts_toward_rate_limit(client, settings_env):
         files=[("file", ("a.pdf", b"%PDF-1.4\n", "application/pdf"))],
     )
     assert created.status_code == 202, created.text
-    job_id = created.json()["job_id"]
+    created_body = created.json()
+    job_id = created_body["job_id"]
     appended = client.post(
         "/api/v1/jobs",
         data={"job_id": job_id},
         files=[("file", ("b.pdf", b"%PDF-1.4\n", "application/pdf"))],
+        headers=_job_headers(created_body),
     )
     assert appended.status_code == 429
 

@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     app_name: str = "合同避坑审查"
     version: str = "0.1.0"
 
+    # 运行环境：ENV / APP_ENV / ENVIRONMENT 任一为 production/prod 即视为生产
+    env: str = "development"
+    app_env: str = ""
+    environment: str = ""
+
     # 数据存储：本地默认 SQLite（零配置），Docker Compose 使用 PostgreSQL
     database_url: str = "sqlite+pysqlite:///./data/contract_guard.db"
     upload_dir: Path = Path("./data/uploads")
@@ -78,6 +83,46 @@ class Settings(BaseSettings):
     # 受信反向代理（逗号分隔 IP/CIDR/主机名）：只有来自这些地址的请求才解析 X-Forwarded-For
     # 默认仅本机；Docker Compose 默认覆盖为 Docker 私网网段
     trusted_proxies: str = "127.0.0.1,::1"
+
+    # 访问控制限流参数
+    redeem_attempts_per_hour: int = 10
+    events_per_minute: int = 60
+
+    @property
+    def is_production(self) -> bool:
+        return any(
+            (value or "").strip().lower() in {"production", "prod"}
+            for value in (self.env, self.app_env, self.environment)
+        )
+
+    def validate_for_startup(self) -> None:
+        """生产模式启动自检：拒绝弱口令、模拟支付、开发登录和宽松 CORS。"""
+        if not self.is_production:
+            return
+        from urllib.parse import urlparse
+
+        problems: list[str] = []
+        if len(self.admin_token or "") < 32:
+            problems.append("ADMIN_TOKEN 必须设置且不少于 32 字符")
+        if self.allow_mock_payment:
+            problems.append("生产环境禁止开启 ALLOW_MOCK_PAYMENT")
+        if self.dev_auth_enabled:
+            problems.append("生产环境禁止开启 DEV_AUTH_ENABLED")
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        if not origins:
+            problems.append("生产环境必须显式配置 CORS_ORIGINS")
+        for origin in origins:
+            if origin == "*":
+                problems.append("生产环境 CORS_ORIGINS 禁止通配符 *")
+                continue
+            parsed = urlparse(origin)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https":
+                problems.append(f"生产环境 CORS 来源必须使用 https: {origin}")
+            if not host or host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost"):
+                problems.append(f"生产环境 CORS 来源禁止本地/回环地址: {origin}")
+        if problems:
+            raise RuntimeError("生产环境配置不安全：" + "；".join(problems))
 
     def ensure_dirs(self) -> None:
         self.upload_dir.mkdir(parents=True, exist_ok=True)

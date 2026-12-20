@@ -67,25 +67,44 @@ def get_session_factory() -> sessionmaker[Session]:
 
 
 def _run_light_migrations(engine: Engine) -> None:
-    """轻量幂等补列：兼容 create_all 不会为旧表新增列的升级场景。"""
+    """轻量幂等迁移：兼容旧库补列与配对码列宽升级（MVP 不引入 Alembic）。"""
     inspector = inspect(engine)
-    if not inspector.has_table("jobs"):
-        return
-    columns = {c["name"] for c in inspector.get_columns("jobs")}
-    if "revision" in columns:
-        return
-    try:
-        with engine.begin() as conn:
-            conn.execute(
-                text("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
-            )
-    except (OperationalError, ProgrammingError):
-        # 多进程同时启动（api + worker）时可能并发补列；确认列已存在则视为成功
-        inspector = inspect(engine)
+    if inspector.has_table("jobs"):
         columns = {c["name"] for c in inspector.get_columns("jobs")}
+        if "access_token_hash" not in columns:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE jobs ADD COLUMN access_token_hash VARCHAR(64) NOT NULL DEFAULT ''"
+                        )
+                    )
+            except (OperationalError, ProgrammingError):
+                inspector = inspect(engine)
+                if "access_token_hash" not in {c["name"] for c in inspector.get_columns("jobs")}:
+                    raise
         if "revision" not in columns:
-            raise
-
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+                    )
+            except (OperationalError, ProgrammingError):
+                inspector = inspect(engine)
+                if "revision" not in {c["name"] for c in inspector.get_columns("jobs")}:
+                    raise
+    if inspector.has_table("pairing_codes"):
+        col = next(
+            (c for c in inspector.get_columns("pairing_codes") if c["name"] == "code"), None
+        )
+        length = getattr(col["type"], "length", None) if col else None
+        # SQLite 的字符串列宽不强制；PostgreSQL 需要显式扩列以容纳 22 位高熵配对码
+        if length is not None and length < 32 and engine.dialect.name != "sqlite":
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE pairing_codes ALTER COLUMN code TYPE VARCHAR(32)"))
+            except (OperationalError, ProgrammingError):
+                raise
 
 def init_db(url: str | None = None) -> None:
     """建表 + 轻量补列迁移（MVP 阶段不引入 Alembic）。"""
