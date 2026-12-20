@@ -57,8 +57,8 @@
 | `SMOKE_INSECURE` | 空（https 默认加 `-k`） | 设为 `0` 或 `--secure` 关闭跳过证书校验 |
 
 Web 服务内部固定：`HOST=0.0.0.0`、`PORT=5173`，不发布宿主端口，仅由 Caddy 反代访问。
-`API_BASE` 为空字符串时，合并开发更新后的 `session.js` 会回退为当前页面同源（推荐生产先用 Caddy 同源）；
-若前端版本尚未更新，可显式设置 `API_BASE=https://<DOMAIN>`。
+`API_BASE` 为空字符串时，非 localhost 生产域由前端 `session.js` 回退为当前页面同源（推荐生产先用 Caddy 同源）；
+但前端对 localhost/127.0.0.1 有本地开发回退（`http(s)://localhost:8000`），因此本地 staging 访问 `https://localhost` 时必须显式设置 `API_BASE=https://localhost`（或线上直接设置 `API_BASE=https://<DOMAIN>`）。
 
 ### 2.3 私有收款码行为
 
@@ -81,7 +81,7 @@ cp .env.example .env
 # 编辑 .env：
 #   POSTGRES_PASSWORD=$(openssl rand -hex 24)   # 必填，无弱默认
 #   ADMIN_TOKEN=$(openssl rand -hex 24)
-#   API_BASE=https://localhost                   # 或留空依赖同源 session.js
+#   API_BASE=https://localhost                   # 本地 staging 必须显式设置（localhost 会被前端当作开发域回退 :8000）
 #   PAYMENT_QR_URL=/assets/payment-qr.svg        # 不用私有收款码时保持占位
 #   PAYMENT_QR_URL=/assets/payment-qr.jpg        # 启用私有收款码时同时设置文件名
 #   PAYMENT_QR_FILE=/data/private/payment-qr.jpg
@@ -120,7 +120,7 @@ ADMIN_TOKEN=... deploy/smoke.sh --base-url https://localhost --admin-token "$ADM
    - `APP_ENV=production`（触发 api+worker 启动自检）
    - `POSTGRES_PASSWORD`、`ADMIN_TOKEN` 使用随机长串
    - 真实 `DOMAIN`、`ACME_EMAIL`（如 `ops@example.com`；请确保 80/443 可从公网访问以完成 ACME）
-   - `API_BASE=https://<DOMAIN>`（或留空依赖同源）
+   - `API_BASE=https://<DOMAIN>`（生产非 localhost 域可留空依赖同源；建议显式设置避免多域/预览域歧义）
    - `OCR_ENABLED`、LLM/VLM Key、`CORS_ORIGINS`、`TRUSTED_PROXIES` 等按需配置
    - `PAYMENT_QR_URL=/assets/payment-qr.jpg`、`PAYMENT_QR_FILE=/data/private/payment-qr.jpg`，并把真实收款码放到
      `/opt/contract-guard/private/payment-qr.jpg`（`chmod 600`，属主为运行 Compose 的用户；`PAYMENT_QR_HOST_PATH` 可覆盖）

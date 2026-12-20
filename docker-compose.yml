@@ -129,7 +129,7 @@ services:
     environment:
       HOST: 0.0.0.0
       PORT: "5173"
-      # 为空表示同源（前端 session.js 回退到当前页面 origin）；本地/跨域可显式设置
+      # 为空时非 localhost 生产域回退同源；localhost staging 必须显式设 https://localhost（前端对 localhost 有 :8000 开发回退）
       API_BASE: ${API_BASE:-}
       PAYMENT_QR_URL: ${PAYMENT_QR_URL:-/assets/payment-qr.svg}
       PAYMENT_QR_FILE: ${PAYMENT_QR_FILE:-/data/private/payment-qr.jpg}
