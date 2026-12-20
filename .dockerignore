@@ -1,0 +1,23 @@
+# 防密钥与杂物进入 API/worker 镜像（仅 COPY requirements*.txt 与 app/）
+.env
+.env.*
+.git
+.gitignore
+.venv
+venv
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+data/
+tests/
+deploy/
+private/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store

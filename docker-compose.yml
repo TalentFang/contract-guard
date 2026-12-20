@@ -1,40 +1,60 @@
-# 单机 Docker Compose 部署：caddy（反代 + 静态站） + api + worker + postgres
-# 使用：cp .env.example .env && 修改 ADMIN_TOKEN / POSTGRES_PASSWORD，然后 docker compose up -d --build
+# 单机 Docker Compose 部署：caddy（HTTPS 反代） + web（动态 config.js + 私有收款码） + api + worker + postgres
+# 使用前：准备环境文件（生产 /etc/contract-guard/prod.env，本地可 cp .env.example .env），
+# 至少设置 POSTGRES_PASSWORD、ADMIN_TOKEN；详见 deploy/README.md。
+# 启动：docker compose --env-file prod.env up -d --build
 name: contract-guard
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 x-app-env: &app-env
-  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-contract}:${POSTGRES_PASSWORD:-contract-change-me}@postgres:5432/${POSTGRES_DB:-contract_guard}
+  APP_NAME: ${APP_NAME:-合同避坑审查}
+  APP_ENV: ${APP_ENV:-development}
+  DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-contract}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env file}@postgres:5432/${POSTGRES_DB:-contract_guard}"
   UPLOAD_DIR: /data/uploads
-  WORKER_INLINE: "false"
   RETENTION_DAYS: ${RETENTION_DAYS:-7}
-  # 默认留空：未配置 ADMIN_TOKEN 时管理接口返回 503；生产请在 .env 设置随机长串
+  # 默认留空：未配置 ADMIN_TOKEN 时管理接口返回 503；生产请设置随机长串
   ADMIN_TOKEN: ${ADMIN_TOKEN:-}
-  # 默认关闭模拟支付；本地演示可在 .env 显式设为 true
+  # 默认关闭模拟支付；本地演示可在 env 显式设为 true
   ALLOW_MOCK_PAYMENT: ${ALLOW_MOCK_PAYMENT:-false}
-  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
-  LLM_API_KEY: ${LLM_API_KEY:-}
-  LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
-  VLM_BASE_URL: ${VLM_BASE_URL:-}
-  VLM_API_KEY: ${VLM_API_KEY:-}
-  VLM_MODEL: ${VLM_MODEL:-qwen-vl-plus}
-  OCR_ENABLED: ${OCR_ENABLED:-true}
   MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
   MAX_TOTAL_UPLOAD_MB: ${MAX_TOTAL_UPLOAD_MB:-60}
   MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-20}
   MAX_PAGES: ${MAX_PAGES:-20}
   MAX_BLOCK_CHARS: ${MAX_BLOCK_CHARS:-50000}
   MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-200000}
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+  LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+  LLM_MAX_INPUT_CHARS: ${LLM_MAX_INPUT_CHARS:-18000}
+  LLM_SESSION_ID: ${LLM_SESSION_ID:-}
   LLM_MAX_FINDINGS: ${LLM_MAX_FINDINGS:-10}
-  # 受信反代：Docker 私网 + 本机；只有这些来源的 X-Forwarded-For 会被采信
-  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1,::1}
+  VLM_BASE_URL: ${VLM_BASE_URL:-}
+  VLM_API_KEY: ${VLM_API_KEY:-}
+  VLM_MODEL: ${VLM_MODEL:-qwen-vl-plus}
+  OCR_ENABLED: ${OCR_ENABLED:-true}
+  OCR_MIN_TEXT_CHARS: ${OCR_MIN_TEXT_CHARS:-40}
+  OCR_DPI: ${OCR_DPI:-150}
+  OCR_MIN_SCORE: ${OCR_MIN_SCORE:-0.5}
+  # 容器内强制使用独立 worker 服务轮询数据库
+  WORKER_INLINE: "false"
+  WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-1.0}
+  CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-600}
   ANONYMOUS_JOBS_PER_HOUR: ${ANONYMOUS_JOBS_PER_HOUR:-5}
   JOBS_PER_USER_PER_DAY: ${JOBS_PER_USER_PER_DAY:-30}
   MAX_ACTIVE_JOBS: ${MAX_ACTIVE_JOBS:-50}
   MAX_ACTIVE_JOBS_PER_USER: ${MAX_ACTIVE_JOBS_PER_USER:-4}
+  PAIRING_CODE_TTL_SECONDS: ${PAIRING_CODE_TTL_SECONDS:-600}
   WX_APPID: ${WX_APPID:-}
   WX_SECRET: ${WX_SECRET:-}
   DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-false}
   CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
+  # 受信反代：Docker 私网 + 本机；只有这些来源的 X-Forwarded-For 会被采信
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1,::1}
 
 services:
   postgres:
@@ -42,7 +62,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-contract}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-contract-change-me}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env file}"
       POSTGRES_DB: ${POSTGRES_DB:-contract_guard}
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -51,6 +71,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+    stop_grace_period: 60s
+    logging: *default-logging
 
   api:
     build: .
@@ -70,6 +92,8 @@ services:
       timeout: 5s
       retries: 6
       start_period: 10s
+    stop_grace_period: 30s
+    logging: *default-logging
 
   worker:
     build: .
@@ -83,20 +107,64 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+    stop_grace_period: 30s
+    logging: *default-logging
+
+  web:
+    build:
+      # 构建上下文为 contract-guard-web 仓库根（与 contract-guard 同级目录）
+      context: ${WEB_REPO_DIR:-../contract-guard-web}
+      dockerfile: web/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: "5173"
+      # 为空表示同源（前端 session.js 回退到当前页面 origin）；本地/跨域可显式设置
+      API_BASE: ${API_BASE:-}
+      PAYMENT_QR_URL: ${PAYMENT_QR_URL:-/assets/payment-qr.svg}
+      PAYMENT_QR_FILE: ${PAYMENT_QR_FILE:-/data/private/payment-qr.jpg}
+      ANALYTICS_ENDPOINT: ${ANALYTICS_ENDPOINT:-}
+      MOCK_DEFAULT: ${MOCK_DEFAULT:-false}
+    volumes:
+      # 只挂载宿主机上的单张私有收款码文件（只读）；create_host_path: false 防止路径缺失时被创建成目录
+      - type: bind
+        source: ${PAYMENT_QR_HOST_PATH:-./private/payment-qr.jpg}
+        target: ${PAYMENT_QR_FILE:-/data/private/payment-qr.jpg}
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    logging: *default-logging
 
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    environment:
+      # 站点域名与 ACME 邮箱：ACME_EMAIL=internal 时使用 Caddy 内置 CA（本地自签）；
+      # 生产填写真实邮箱走 Let's Encrypt，并在 Caddyfile 中配置 ACME_EMAIL。
+      DOMAIN: ${DOMAIN:-localhost}
+      ACME_EMAIL: ${ACME_EMAIL:-internal}
     ports:
       - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      # 前端 build 产物目录（可选）：把 contract-guard-web 的 build 结果放到 ./web-dist
-      - ./web-dist:/srv/web:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    logging: *default-logging
 
 volumes:
   pgdata:
