@@ -6,7 +6,7 @@ import datetime as dt
 import secrets
 import uuid
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -121,18 +121,34 @@ class Entitlement(Base):
     job: Mapped[Job] = relationship(back_populates="entitlements")
 
 
+class RedeemBatch(Base):
+    """兑换码批次（M2 发码管理；与 RedeemCode 逻辑关联，不做 DB 外键以便轻量迁移）。"""
+
+    __tablename__ = "redeem_batches"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(40), default="admin")
+
+
 class RedeemCode(Base):
     __tablename__ = "redeem_codes"
 
     code: Mapped[str] = mapped_column(String(64), primary_key=True)
-    batch_id: Mapped[str] = mapped_column(String(32), default=lambda: uuid.uuid4().hex[:8])
+    batch_id: Mapped[str] = mapped_column(String(32), default=lambda: uuid.uuid4().hex[:8], index=True)
     note: Mapped[str | None] = mapped_column(String(120), nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow)
-    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
-    used_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    used_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     used_by_job_id: Mapped[str | None] = mapped_column(
         String(32), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True
     )
+    voided_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    void_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
 class PairingCode(Base):
@@ -163,3 +179,23 @@ class Event(Base):
     utm_campaign: Mapped[str | None] = mapped_column(String(120), nullable=True)
     props: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class AuditLog(Base):
+    """管理/兑换审计（只追加；不存 token、完整码、合同原文）。"""
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        Index("ix_audit_logs_action_created_at", "action", "created_at"),
+        Index("ix_audit_logs_batch_id_created_at", "batch_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    actor: Mapped[str] = mapped_column(String(40), default="admin-http")
+    batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    entity_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    entity_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(32), nullable=True)

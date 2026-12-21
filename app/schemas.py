@@ -70,6 +70,29 @@ class AdminRedeemCodesRequest(BaseModel):
     count: int = Field(default=1, ge=1, le=200)
     note: str | None = Field(default=None, max_length=120)
     expires_days: int | None = Field(default=None, ge=1, le=365)
+    batch_name: str | None = Field(default=None, max_length=80)
+    batch_note: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=40)
+
+
+class AdminVoidBatchRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=120)
+
+
+class AdminVoidCodesRequest(BaseModel):
+    codes: list[str] = Field(default_factory=list, max_length=100)
+    reason: str | None = Field(default=None, max_length=120)
+
+    @field_validator("codes")
+    @classmethod
+    def _normalize_codes(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for raw in value:
+            code = (raw or "").strip().upper()
+            if not code or len(code) > 64:
+                raise ValueError("兑换码格式不正确")
+            normalized.append(code)
+        return normalized
 
 
 class RiskOut(BaseModel):

@@ -11,11 +11,11 @@ import logging
 from pathlib import Path
 from typing import Any, Sequence
 
-from sqlalchemy import and_, or_, update
+from sqlalchemy import and_, delete, or_, update
 
 from .. import db
 from ..config import Settings, get_settings
-from ..models import Job, Report, utcnow
+from ..models import AuditLog, Job, Report, utcnow
 from ..normalize import MIN_QUOTE_CHARS, normalize_level, normalize_text, verify_quote
 from ..parse import PageText, ParseError, extract_pages, truncate_pages
 from ..rules import Rule, detect_scenario, load_rules, match_rules, rules_by_id
@@ -523,5 +523,8 @@ def cleanup_expired(settings: Settings | None = None) -> int:
             _remove_files(_job_paths(job))
             session.delete(job)
             deleted += 1
+        # M2 A：审计日志按 AUDIT_RETENTION_DAYS（默认 180 天）独立保留期清理，幂等
+        audit_cutoff = now - dt.timedelta(days=settings.audit_retention_days)
+        session.execute(delete(AuditLog).where(AuditLog.created_at < audit_cutoff))
         session.commit()
     return deleted

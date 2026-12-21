@@ -7,7 +7,7 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # M2 固定全系统文本上限（v1.1 §3.4）：配置只能收紧，不能放宽超过这两个值。
@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+pysqlite:///./data/contract_guard.db"
     upload_dir: Path = Path("./data/uploads")
     retention_days: int = 7
+    # 审计日志留存天数（M2 A；清理任务按 UTC 截止时间幂等删除）
+    audit_retention_days: int = Field(default=180, ge=1, le=3650)
 
     # 管理后台与支付（默认关闭模拟支付；ADMIN_TOKEN 留空时管理接口拒绝请求）
     admin_token: str = ""
@@ -87,6 +89,8 @@ class Settings(BaseSettings):
     # export 与 delete 合计 60 次/小时/IP 共用同一桶
     rate_limit_export_delete_per_hour: int = 60
     rate_limit_events_per_minute: int = 120
+    # 管理接口（/api/v1/admin/*）全局限流：默认 60 次/分钟/IP，范围 1..1000
+    rate_limit_admin_per_minute: int = Field(default=60, ge=1, le=1000)
 
     # 微信小程序登录：未配置 WX_APPID/WX_SECRET 时，仅显式开启 DEV_AUTH_ENABLED 才允许 dev 回落
     wx_appid: str = ""
@@ -127,6 +131,34 @@ class Settings(BaseSettings):
         self.upload_dir.mkdir(parents=True, exist_ok=True)
 
 
+_PLACEHOLDER_ADMIN_TOKENS = {
+    "changeme",
+    "change-me",
+    "change_me",
+    "admin",
+    "admin-token",
+    "token",
+    "secret",
+    "test-admin",
+    "test-token",
+    "password",
+    "replace-me",
+    "your-admin-token",
+    "your_admin_token",
+    "example",
+}
+
+
+def _looks_placeholder_admin_token(token: str) -> bool:
+    value = (token or "").strip().lower()
+    if value in _PLACEHOLDER_ADMIN_TOKENS:
+        return True
+    return any(
+        marker in value
+        for marker in ("changeme", "change-me", "change_me", "replace-me", "placeholder", "your-admin-token", "example", "test-admin", "<openssl", "openssl rand")
+    )
+
+
 _WEAK_POSTGRES_PASSWORDS = {
     "",
     "postgres",
@@ -146,6 +178,8 @@ def _production_violations(settings: Settings) -> list[str]:
     problems: list[str] = []
     if not settings.admin_token or len(settings.admin_token) < 32:
         problems.append("ADMIN_TOKEN 缺失或长度不足 32 字符")
+    elif _looks_placeholder_admin_token(settings.admin_token):
+        problems.append("ADMIN_TOKEN 仍为占位符/示例值，请改为高随机长串")
     if settings.allow_mock_payment:
         problems.append("ALLOW_MOCK_PAYMENT 在 production 下必须为 false")
     if settings.dev_auth_enabled:
