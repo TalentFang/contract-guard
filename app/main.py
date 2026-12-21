@@ -1383,6 +1383,10 @@ def _register_routes(app: FastAPI) -> None:
             raise HTTPException(404, "批次不存在")
         reason = (body.reason or "").strip() or None
         now = utcnow()
+        # 回滚兼容：M1 兑换条件只看 used_at 与 expires_at，不识别 voided_at。
+        # 作废时同步写入已过期时间，回滚到 M1 应用后已作废码仍不可兑换；
+        # M2 状态判定与明细审计仍以 voided_at 为准。
+        rollback_expires_at = now - dt.timedelta(seconds=1)
         # 仅作废未使用且尚未作废的码；已使用码绝不作废，重复调用幂等
         result = session.execute(
             update(RedeemCode)
@@ -1391,7 +1395,11 @@ def _register_routes(app: FastAPI) -> None:
                 RedeemCode.used_at.is_(None),
                 RedeemCode.voided_at.is_(None),
             )
-            .values(voided_at=now, void_reason=reason)
+            .values(
+                voided_at=now,
+                void_reason=reason,
+                expires_at=rollback_expires_at,
+            )
         )
         voided_count = int(result.rowcount or 0)
         skipped_used_count = int(
@@ -1482,6 +1490,8 @@ def _register_routes(app: FastAPI) -> None:
             raise HTTPException(400, "请提供要作废的兑换码")
         reason = (body.reason or "").strip() or None
         now = utcnow()
+        # 同批次作废：同步设置 M1 可识别的过期时间，保证回滚兼容。
+        rollback_expires_at = now - dt.timedelta(seconds=1)
         voided: list[str] = []
         skipped: list[str] = []
         fingerprints: list[str] = []
@@ -1493,7 +1503,11 @@ def _register_routes(app: FastAPI) -> None:
                     RedeemCode.used_at.is_(None),
                     RedeemCode.voided_at.is_(None),
                 )
-                .values(voided_at=now, void_reason=reason)
+                .values(
+                    voided_at=now,
+                    void_reason=reason,
+                    expires_at=rollback_expires_at,
+                )
             )
             masked = _mask_code(code)
             if result.rowcount == 1:

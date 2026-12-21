@@ -54,7 +54,7 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 161 个用例（`pytest -q` 实测 161 passed；M2 A 线新增 `tests/test_admin_redeem.py`、`tests/test_m2_migrations.py`、`tests/test_redeem_admin_cli.py`），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏；M2 发码管理（`X-Admin-Token` 常量时间鉴权、生产默认配置自检、管理限流、批次/发码/列表掩码/作废/重复与并发幂等/CSV 安全转义与导出审计、审计日志脱敏与筛选、旧库 SQLite 幂等迁移与 legacy 批次归并、CLI 私有文件权限与无明文打印、管理端 chunked/无 Content-Length 实际请求体 16KB 边界与超限不建批次、非 ASCII 口令 401、CLI 发码预设校验/取消不调用 API 与异常响应友好处理）。
+当前默认 168 个用例（`pytest -q` 实测 168 passed、2 skipped；跳过项为需设置 `CG_TEST_PG_ADMIN_DSN` 的 PostgreSQL 并发初始化测试，设置后共 170 passed；M2 A 线新增 `tests/test_admin_redeem.py`、`tests/test_m2_migrations.py`、`tests/test_redeem_admin_cli.py`、`tests/test_pg_concurrency.py`），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏；M2 发码管理（`X-Admin-Token` 常量时间鉴权、生产默认配置自检、管理限流、批次/发码/列表掩码/作废/重复与并发幂等/CSV 安全转义与导出审计、审计日志脱敏与筛选、旧库 SQLite 幂等迁移与 legacy 批次归并、CLI 私有文件权限与无明文打印、管理端 chunked/无 Content-Length 实际请求体 16KB 边界与超限不建批次、非 ASCII 口令 401、CLI 发码预设校验/取消不调用 API 与异常响应友好处理、CLI 发码前输出文件预占/同路径并发锁/不可写目录与磁盘写满探测（失败不调用 API 不建批次）、作废同步过期时间保证回滚 M1 后不可兑换、PostgreSQL 4 进程并发 `init_db` 建表/迁移串行化（advisory lock））。
 
 ## Docker Compose 部署（caddy + web + api + worker + postgres）
 
@@ -78,7 +78,7 @@ curl http://127.0.0.1:8000/api/v1/health
 - `CORS_ORIGINS` 默认只允许本地前端地址；配置为 `*` 不会放开跨域，浏览器扩展来源由内置正则单独放行。
 - `ADMIN_TOKEN` 默认留空，此时管理接口返回 503；生产务必设置随机长串（如 `openssl rand -hex 24`）。
 - 真实客户端 IP：API 默认关闭 uvicorn proxy headers，由应用按 `TRUSTED_PROXIES`（默认 `172.16.0.0/12,127.0.0.1,::1`）校验直连来源是否为受信反代；仅受信来源才从右到左解析 `X-Forwarded-For` 取真实客户端 IP，用于匿名限流。非受信直连忽略 XFF。
-- 数据库轻量迁移：启动时 `init_db` 会检查旧库 `jobs` 表，缺失 `revision` 列时自动执行 `ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`（幂等，兼容 api/worker 并发启动）；`redeem_codes` 自动补 `voided_at/void_reason` 与查询索引，旧码归入 `legacy` 批次（幂等，兼容 SQLite 与 PostgreSQL）。
+- 数据库轻量迁移：启动时 `init_db` 会检查旧库 `jobs` 表，缺失 `revision` 列时自动执行 `ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`（幂等，兼容 api/worker 并发启动）；`redeem_codes` 自动补 `voided_at/void_reason` 与查询索引，旧码归入 `legacy` 批次（幂等，兼容 SQLite 与 PostgreSQL）。PostgreSQL 下 `init_db` 使用会话级 advisory lock 将建表/索引/补列/legacy 归并串行化，多进程或多实例同时启动不会因系统目录唯一约束竞态失败；锁随连接关闭自动释放。
 - 审计日志表 `audit_logs` 记录发码/作废/导出/兑换/清理等关键动作，默认留存 `AUDIT_RETENTION_DAYS=180` 天。
 
 ## 主要接口（base: `/api/v1`）
@@ -98,8 +98,8 @@ curl http://127.0.0.1:8000/api/v1/health
 | GET | `/jobs/{id}/export?format=md` | 导出 Markdown（遵守锁定规则，未解锁不泄露锁定原文） |
 | POST | `/events` | 轻量埋点（可选 UTM）；props 限 10 个键、值仅基础类型、单值字符串 ≤200 字符、序列化 ≤1024 字节 |
 | POST | `/admin/redeem-codes` | 管理端批量生成兑换码（`CG-` + 32 位十六进制，128bit 熵），需要 `X-Admin-Token`；`ADMIN_TOKEN` 未配置返回 503，口令错误 401；支持 `batch_name/batch_note/source` |
-| GET | `/admin/batches`、`/admin/batches/{batch_id}` | 批次列表/详情（status 派生：active/expiring/used/expired/voided 等） |
-| POST | `/admin/batches/{batch_id}/void` | 整批作废（仅未使用且未作废码生效，含已过期未使用码；已使用码不作废；`skipped_used_count` 为已使用码数；重复调用幂等） |
+| GET | `/admin/batches`、`/admin/batches/{batch_id}` | 批次列表/详情（返回 `counts`：unused/used/expired/voided/total；详情另含 `used_rate`，无批次级 status 字段） |
+| POST | `/admin/batches/{batch_id}/void` | 整批作废（仅未使用且未作废码生效，含已过期未使用码；已使用码不作废；`skipped_used_count` 为已使用码数；重复调用幂等；作废同时把 `expires_at` 置为已过期以兼容回滚 M1，见下「回滚口径」） |
 | GET | `/admin/redeem-codes` | 兑换码列表（仅返回 `masked_code` 如 `CG-…1234`，不返回完整明文码；支持 batch_id/status/limit/offset） |
 | POST | `/admin/redeem-codes/void` | 按码作废（请求体最多 100 个码，自动去重/大写） |
 | GET | `/admin/redeem-codes/export` | 导出完整码 CSV（带 BOM、公式注入转义；单次上限 5000 行，需缩小筛选条件；导出写入审计） |
@@ -171,6 +171,10 @@ python tools/redeem_admin.py audit --action export --limit 50 --json
 
 安全口径：列表接口与审计详情只保存/返回掩码（`CG-…` + 末 4 位）；明文码仅在发码响应、管理员显式 CSV 导出与 CLI `issue/export` 的私有文件中出现。CSV 以 `'` 前缀中和以 `= + - @`、Tab、CR 开头的单元格（公式注入防护）；导出动作写入审计但不记录导出的明文码。管理 Token 不出现在日志、CLI 参数或错误输出中。
 
+CLI 发码写入保证：`issue` 在调用发码 API **之前**完成输出路径锁（同目录 `.<文件名>.redeem-admin.lock` 的 flock 独占，防同路径并发写丢码）、输出文件预占（无 `--force` 用 `O_EXCL` 创建 0600 最终文件；`--force` 在同目录创建 0600 临时文件，成功后原子 `os.replace` 覆盖）、256KB 落盘探测（尽早暴露只读/满盘/配额失败）。目录不存在/不可写、目标是目录、文件已存在、磁盘失败、TTY 取消或并发占用都会在 API 调用前失败，不创建批次；任何准备或 API 失败都会清理预占文件与锁，不留空文件。`export` 仍先校准路径再请求并在成功后写 0600 文件（不创建批次）。
+
+回滚口径（M2 → M1 `a8e2eef`）：M1 兑换只按 `used_at IS NULL AND (expires_at IS NULL OR expires_at > now)` 判定，不识别 `voided_at`。M2 两个作废入口（批次/按码）在写入 `voided_at`、`void_reason` 的同一条 UPDATE 中把 `expires_at` 置为 `now - 1 秒`，因此已作废未使用码在回滚到 M1 应用后也因已过期而不可兑换；已使用码与未作废码语义不变，回滚期间表结构/`voided_at` 数据保留，重新升级回 M2 后仍能正确显示为 voided 并继续审计。若从 M2 之前备份恢复数据库，则按备份时点状态为准。
+
 兑换码单次有效（绑定首个使用的 job；同一 job 可幂等重复兑换且不计失败）；无效/已使用/过期/不存在统一返回 400「兑换码无效或已使用」，避免枚举。配对码无效统一返回 400「配对码无效或已使用」。
 
 限流（单进程内存桶，按客户端真实 IP 摘要；多实例部署需改用共享存储）：配对码生成与 `/auth/pair` 合并 20 次/小时；`/jobs/{id}/redeem` 30 次/小时且失败 10 次/小时；任务查询 600 次/分钟；导出与删除合并 60 次/小时；`/events` 120 次/分钟。阈值均可通过 `.env` 中 `RATE_LIMIT_*` 覆盖，超限统一返回 429「请求过于频繁，请稍后再试」。
@@ -215,5 +219,5 @@ python tools/redeem_admin.py audit --action export --limit 50 --json
 - 模型调用未做结果缓存与并发限流；单份成本目标（≤¥0.5/份、<90 秒）需在有 DeepSeek key 后按真实合同样本压测。
 - SQLite 用于本地/测试；生产请用 Docker Compose 的 PostgreSQL（`postgresql+psycopg://...`）。
 - 数据库无完整迁移工具：MVP 用 `create_all` + 启动时轻量补列（已自动兼容旧库补 `jobs.revision`），后续结构性变更建议引入 Alembic。
-- M2 A 线迁移（`_run_m2_admin_migrations`：补 `voided_at/void_reason`、索引、legacy 批次归并）本地仅完成 SQLite 幂等实测；PostgreSQL 分支（`TIMESTAMP`/`VARCHAR`、并发补列/建索引、legacy 插入冲突重试）尚无本地 PG 实跑证据，需 QA/运维在 PostgreSQL 环境补跑并发/重跑/全新与 M1 升级迁移测试后才能视为通过。
+- M2 A 线迁移与并发：本地已实测 SQLite（旧库/全新/重跑幂等）与 PostgreSQL 16.16（全新空库、M1 旧库、已迁移库；4 进程并发 `init_db` 均 4/4 成功，advisory lock 串行化建表/补列/索引/legacy 归并），并已验证作废后按 M1 兑换 SQL 语义不可兑换。可复现：`CG_TEST_PG_ADMIN_DSN=postgresql://USER:PASS@127.0.0.1:5432/postgres pytest -q tests/test_pg_concurrency.py`。部署脚本的备份/恢复/回滚仍因当前无 Docker 环境未做端到端演练，上线前由运维按 deploy/README 执行。
 - 部署上线所需的域名、HTTPS 证书、对象存储、微信/支付商户配置等由主人后续提供；当前仅提供本地 Compose + Caddy 反代。

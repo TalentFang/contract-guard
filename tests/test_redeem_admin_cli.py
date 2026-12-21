@@ -454,3 +454,150 @@ def test_cli_http_error_and_connection_error(token_file, fake_api, capsys):
     assert cli.main(["batches", "--api-base", BASE, "--token-file", str(token_file)]) == 3
     err = capsys.readouterr().err
     assert "连接异常" in err and "Traceback" not in err and TOKEN not in err
+
+
+def test_cli_issue_unwritable_directory_does_not_call_api(
+    token_file, tmp_path, fake_api, capsys
+):
+    requests, responses = fake_api
+    ro_dir = tmp_path / "readonly"
+    ro_dir.mkdir()
+    os.chmod(ro_dir, 0o555)
+    try:
+        if os.geteuid() != 0:
+            rc = cli.main(
+                [
+                    "issue",
+                    "--api-base",
+                    BASE,
+                    "--token-file",
+                    str(token_file),
+                    "--out",
+                    str(ro_dir / "codes.csv"),
+                ]
+            )
+            captured = capsys.readouterr()
+            assert rc == 2, captured.err
+            assert requests == [] and responses == []
+            assert not (ro_dir / "codes.csv").exists()
+            assert "不可写" in captured.err or "无法写入" in captured.err
+    finally:
+        os.chmod(ro_dir, 0o755)
+
+
+def test_cli_issue_output_is_directory_does_not_call_api(
+    token_file, tmp_path, fake_api, capsys
+):
+    requests, responses = fake_api
+    target = tmp_path / "target_dir"
+    target.mkdir()
+    rc = cli.main(
+        [
+            "issue",
+            "--api-base",
+            BASE,
+            "--token-file",
+            str(token_file),
+            "--out",
+            str(target),
+            "--force",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2 and requests == [] and responses == []
+    assert "目录" in captured.err
+
+
+def test_cli_issue_disk_probe_failure_does_not_call_api(
+    token_file, tmp_path, fake_api, capsys, monkeypatch
+):
+    requests, responses = fake_api
+    out = tmp_path / "disk-full.csv"
+
+    def fail_probe(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "_probe_disk_space", fail_probe)
+    rc = cli.main(
+        [
+            "issue",
+            "--api-base",
+            BASE,
+            "--token-file",
+            str(token_file),
+            "--out",
+            str(out),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2 and requests == [] and responses == []
+    assert not out.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
+    assert not list(tmp_path.glob(".*.lock"))
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_cli_issue_concurrent_same_output_path_second_fails_before_api(
+    token_file, tmp_path, fake_api, capsys, force
+):
+    requests, responses = fake_api
+    out = tmp_path / "same.csv"
+    first = cli._OutputReservation(str(out), force=force).prepare()
+    try:
+        argv = [
+            "issue",
+            "--api-base",
+            BASE,
+            "--token-file",
+            str(token_file),
+            "--out",
+            str(out),
+        ]
+        if force:
+            argv.append("--force")
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 2, captured.err
+        assert requests == [] and responses == []
+        if force:
+            assert "另一个进程" in captured.err
+        else:
+            assert "已存在" in captured.err
+    finally:
+        first.cleanup()
+    assert not out.exists()
+    assert not list(tmp_path.glob(".*.lock"))
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_cli_issue_api_failure_cleans_reserved_output(
+    token_file, tmp_path, fake_api, capsys
+):
+    requests, responses = fake_api
+    out = tmp_path / "failed.csv"
+    responses.append(
+        urllib.error.HTTPError(
+            f"{BASE}/api/v1/admin/redeem-codes",
+            500,
+            "error",
+            hdrs={},
+            fp=io.BytesIO(b'{"detail":"internal"}'),
+        )
+    )
+    rc = cli.main(
+        [
+            "issue",
+            "--api-base",
+            BASE,
+            "--token-file",
+            str(token_file),
+            "--out",
+            str(out),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 3, captured.err
+    assert len(requests) == 1
+    assert not out.exists()
+    assert not list(tmp_path.glob(".*.lock"))
+    assert not list(tmp_path.glob(".*.tmp"))

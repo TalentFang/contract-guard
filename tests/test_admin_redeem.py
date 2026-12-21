@@ -416,6 +416,85 @@ def test_void_batch_only_unused_and_idempotent(client, rental_payload):
     )
 
 
+def test_void_sets_expiry_so_m1_rollback_cannot_redeem(client, rental_payload):
+    from sqlalchemy import text
+
+    # 批次作废路径：一个已使用码保持可用，其余未使用码作废
+    batch_data = _issue(client, count=3)
+    codes = batch_data["codes"]
+    job_id = _create_text_job(client, rental_payload)["job_id"]
+    assert (
+        client.post(
+            f"/api/v1/jobs/{job_id}/redeem", json={"code": codes[0]}
+        ).status_code
+        == 200
+    )
+    voided = client.post(
+        f"/api/v1/admin/batches/{batch_data['batch_id']}/void",
+        json={"reason": "回滚兼容"},
+        headers=ADMIN_HEADERS,
+    )
+    assert voided.status_code == 200 and voided.json()["voided_count"] == 2
+
+    # 单码/小批作废路径
+    single_data = _issue(client, count=1)
+    single_code = single_data["codes"][0]
+    single_void = client.post(
+        "/api/v1/admin/redeem-codes/void",
+        json={"codes": [single_code], "reason": "回滚兼容"},
+        headers=ADMIN_HEADERS,
+    )
+    assert single_void.status_code == 200 and single_void.json()["voided_count"] == 1
+
+    now = utcnow()
+    voided_codes = [codes[1], codes[2], single_code]
+    with db.get_session_factory()() as session:
+        for code in voided_codes:
+            row = session.get(RedeemCode, code)
+            assert row.voided_at is not None
+            assert row.expires_at is not None and row.expires_at <= now
+            assert row.used_at is None
+    # 直接执行 M1（a8e2eef）的兑换条件 SQL：只判断 used_at 与 expires_at，
+    # 不识别 voided_at；作废码在回滚后的 M1 应用中也必须更新 0 行（不可兑换）。
+    with db.get_engine().begin() as conn:
+        for code in voided_codes:
+            result = conn.execute(
+                text(
+                    "UPDATE redeem_codes SET used_at = :now, used_by_job_id = 'm1-job' "
+                    "WHERE code = :code AND used_at IS NULL "
+                    "AND (expires_at IS NULL OR expires_at > :now)"
+                ),
+                {"code": code, "now": now},
+            )
+            assert result.rowcount == 0
+        # M1 下未作废且已使用的码仍不受影响
+        used_result = conn.execute(
+            text(
+                "UPDATE redeem_codes SET used_at = :now, used_by_job_id = 'm1-job' "
+                "WHERE code = :code AND used_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at > :now)"
+            ),
+            {"code": codes[0], "now": now},
+        )
+        assert used_result.rowcount == 0
+
+    # M2 语义不变：状态仍为 voided，导出包含作废码且泄露控制不回归
+    listing = client.get(
+        f"/api/v1/admin/redeem-codes?batch_id={batch_data['batch_id']}",
+        headers=ADMIN_HEADERS,
+    ).json()
+    statuses = {item["masked_code"]: item["status"] for item in listing["items"]}
+    assert statuses[f"CG-…{codes[1][-4:]}"] == "voided"
+    assert statuses[f"CG-…{codes[2][-4:]}"] == "voided"
+    assert statuses[f"CG-…{codes[0][-4:]}"] == "used"
+    export = client.get(
+        "/api/v1/admin/redeem-codes/export?status=voided", headers=ADMIN_HEADERS
+    )
+    assert export.status_code == 200
+    exported_codes = {row[0] for row in list(csv.reader(io.StringIO(export.text)))[1:]}
+    assert set(voided_codes).issubset(exported_codes)
+
+
 def test_redeem_audit_same_tx_idempotent_and_mock_isolated(client, rental_payload):
     data = _issue(client, count=2)
     code = data["codes"][0]

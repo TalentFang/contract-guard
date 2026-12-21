@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import io
 import json
 import os
 import stat
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -199,14 +201,156 @@ def _api_request(
 
 
 def _preflight_output(path: str, *, force: bool) -> None:
-    if os.path.exists(path) and not force:
+    if os.path.isdir(path):
+        raise ValueError(f"输出路径是目录：{path}")
+    if os.path.lexists(path) and not force:
         raise ValueError(f"文件已存在：{path}（如需覆盖请加 --force）")
     parent = os.path.dirname(os.path.abspath(path)) or "."
     if not os.path.isdir(parent):
         raise ValueError(f"输出目录不存在：{parent}")
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise ValueError(f"输出目录不可写：{parent}")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("写入返回 0 字节")
+        view = view[written:]
+
+
+def _probe_disk_space(fd: int) -> None:
+    """API 调用前实际写入并回收预留空间，尽早暴露 ENOSPC/配额/只读文件系统。"""
+    _write_all(fd, b"\0" * (256 * 1024))
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+
+
+class _OutputReservation:
+    """CLI 发码输出预占：在调用发码 API 前完成路径锁、临时/最终文件创建与落盘探测。
+
+    - 同路径并发通过 .<name>.redeem-admin.lock 的 flock 独占，后到者在 API 前失败；
+    - 非 --force 用 O_EXCL 预占最终路径；--force 写同目录 0600 临时文件后原子替换；
+    - 任何准备/确认/API 失败都会关闭并清理预占文件，避免建了批次却丢完整码。
+    """
+
+    def __init__(self, path: str, *, force: bool) -> None:
+        self.path = path
+        self.force = force
+        self.fd: int | None = None
+        self.lock_fd: int | None = None
+        self.lock_path: str | None = None
+        self.temp_path: str | None = None
+        self.created_path: str | None = None
+
+    def prepare(self) -> "_OutputReservation":
+        if os.path.isdir(self.path):
+            raise ValueError(f"输出路径是目录：{self.path}")
+        if os.path.lexists(self.path) and not self.force:
+            raise ValueError(f"文件已存在：{self.path}（如需覆盖请加 --force）")
+        parent = os.path.dirname(os.path.abspath(self.path)) or "."
+        if not os.path.isdir(parent):
+            raise ValueError(f"输出目录不存在：{parent}")
+        base = os.path.basename(os.path.abspath(self.path))
+        lock_path = os.path.join(parent, f".{base}.redeem-admin.lock")
+        try:
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise ValueError(f"输出目录不可写：{parent}") from exc
+        self.lock_fd = lock_fd
+        self.lock_path = lock_path
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            # 锁被其他进程持有：只关闭本进程 fd，绝不 unlink 对方的锁文件
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            self.lock_fd = None
+            self.lock_path = None
+            raise ValueError(f"输出文件正在被另一个进程写入：{self.path}") from exc
+        try:
+            if os.path.isdir(self.path):
+                raise IsADirectoryError(self.path)
+            if self.force:
+                fd, temp_path = tempfile.mkstemp(
+                    prefix=f".{base}.", suffix=".tmp", dir=parent
+                )
+                self.fd = fd
+                self.temp_path = temp_path
+            else:
+                fd = os.open(
+                    self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+                self.fd = fd
+                self.created_path = self.path
+            os.fchmod(self.fd, 0o600)
+            _probe_disk_space(self.fd)
+        except FileExistsError as exc:
+            self.cleanup()
+            raise ValueError(f"文件已存在：{self.path}（如需覆盖请加 --force）") from exc
+        except OSError as exc:
+            self.cleanup()
+            raise ValueError(f"无法写入文件：{self.path}") from exc
+        return self
+
+    def commit(self, content: bytes) -> None:
+        if self.fd is None:
+            raise RuntimeError("输出预占尚未就绪")
+        try:
+            _write_all(self.fd, content)
+            os.fsync(self.fd)
+            os.close(self.fd)
+            self.fd = None
+            if self.force:
+                assert self.temp_path is not None
+                os.replace(self.temp_path, self.path)
+                self.temp_path = None
+            else:
+                self.created_path = None
+        except OSError as exc:
+            self.cleanup()
+            raise ValueError(f"写入文件失败：{self.path}") from exc
+        self._release_lock()
+
+    def _release_lock(self) -> None:
+        if self.lock_path is not None:
+            try:
+                os.unlink(self.lock_path)
+            except OSError:
+                pass
+            self.lock_path = None
+        if self.lock_fd is not None:
+            try:
+                os.close(self.lock_fd)
+            except OSError:
+                pass
+            self.lock_fd = None
+
+    def cleanup(self) -> None:
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        for attr in ("temp_path", "created_path"):
+            path = getattr(self, attr)
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+        self._release_lock()
 
 
 def _write_private(path: str, content: bytes, *, force: bool) -> None:
+    if os.path.isdir(path):
+        raise ValueError(f"输出路径是目录：{path}")
     if os.path.exists(path) and not force:
         raise ValueError(f"文件已存在：{path}（如需覆盖请加 --force）")
     flags = os.O_WRONLY | os.O_CREAT
@@ -246,52 +390,60 @@ def _cmd_issue(ctx: Context, args: argparse.Namespace) -> int:
     _check_range("--count", args.count, 1, 200)
     if args.expires_days is not None:
         _check_range("--expires-days", args.expires_days, 1, 365)
-    # 所有 --out/TTY/确认/路径校验必须在调用发码 API 之前完成，避免批次已创建但完整码丢失
+    # 所有 --out/TTY/确认/路径校验/文件预占必须在调用发码 API 之前完成，
+    # 避免批次已创建但完整码丢失。
     out_path = args.out
-    if out_path:
-        _preflight_output(out_path, force=args.force)
-    else:
-        if not sys.stdin.isatty():
-            raise ValueError(
-                "未指定 --out：完整兑换码不会打印到终端，请用 --out FILE 保存为 0600 文件"
+    reservation: _OutputReservation | None = None
+    try:
+        if out_path:
+            reservation = _OutputReservation(out_path, force=args.force).prepare()
+        else:
+            if not sys.stdin.isatty():
+                raise ValueError(
+                    "未指定 --out：完整兑换码不会打印到终端，请用 --out FILE 保存为 0600 文件"
+                )
+            out_path = "redeem-codes.csv"
+            _preflight_output(out_path, force=args.force)
+            answer = (
+                input(f"未指定 --out：将完整兑换码写入 {out_path}（权限 0600）？[y/N]: ")
+                .strip()
+                .lower()
             )
-        out_path = "redeem-codes.csv"
-        _preflight_output(out_path, force=args.force)
-        answer = (
-            input(f"未指定 --out：将完整兑换码写入 {out_path}（权限 0600）？[y/N]: ")
-            .strip()
-            .lower()
-        )
-        if answer not in ("y", "yes"):
-            raise ValueError("已取消：未保存完整兑换码（未调用发码接口）")
-    body: dict = {"count": args.count}
-    for key, value in (
-        ("note", args.note),
-        ("batch_name", args.batch_name),
-        ("batch_note", args.batch_note),
-        ("source", args.source),
-        ("expires_days", args.expires_days),
-    ):
-        if value is not None:
-            body[key] = value
-    data = _api_request(ctx, "POST", "/api/v1/admin/redeem-codes", body=body)
-    codes = list(data.get("codes") or [])
-    batch_id = str(data.get("batch_id") or "")
-    csv_bytes = _private_csv(
-        ["code", "batch_id", "batch_name", "note", "created_at", "expires_at"],
-        [
+            if answer not in ("y", "yes"):
+                raise ValueError("已取消：未保存完整兑换码（未调用发码接口）")
+            reservation = _OutputReservation(out_path, force=args.force).prepare()
+        body: dict = {"count": args.count}
+        for key, value in (
+            ("note", args.note),
+            ("batch_name", args.batch_name),
+            ("batch_note", args.batch_note),
+            ("source", args.source),
+            ("expires_days", args.expires_days),
+        ):
+            if value is not None:
+                body[key] = value
+        data = _api_request(ctx, "POST", "/api/v1/admin/redeem-codes", body=body)
+        codes = list(data.get("codes") or [])
+        batch_id = str(data.get("batch_id") or "")
+        csv_bytes = _private_csv(
+            ["code", "batch_id", "batch_name", "note", "created_at", "expires_at"],
             [
-                code,
-                batch_id,
-                str(data.get("batch_name") or ""),
-                args.note or "",
-                str(data.get("created_at") or ""),
-                str(data.get("expires_at") or ""),
-            ]
-            for code in codes
-        ],
-    )
-    _write_private(out_path, csv_bytes, force=args.force)
+                [
+                    code,
+                    batch_id,
+                    str(data.get("batch_name") or ""),
+                    args.note or "",
+                    str(data.get("created_at") or ""),
+                    str(data.get("expires_at") or ""),
+                ]
+                for code in codes
+            ],
+        )
+        reservation.commit(csv_bytes)
+        reservation = None
+    finally:
+        if reservation is not None:
+            reservation.cleanup()
     masked = [_mask_code(code) for code in codes]
     if ctx.json_output:
         print(

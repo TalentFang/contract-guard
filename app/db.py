@@ -18,6 +18,8 @@ class Base(DeclarativeBase):
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 _engine_url: str | None = None
+# PostgreSQL 建表/补列迁移跨进程串行化；SQLite 为文件级串行，无需 advisory lock。
+_M2_INIT_LOCK_KEY = 0x43474D3241444D4E
 
 
 def _make_engine(url: str) -> Engine:
@@ -267,15 +269,41 @@ def _run_m2_admin_migrations(engine: Engine) -> None:
             )
 
 
+def _init_schema_and_migrate(engine: Engine) -> None:
+    Base.metadata.create_all(bind=engine)
+    _run_light_migrations(engine)
+
+
 def init_db(url: str | None = None) -> None:
-    """建表 + 轻量补列迁移（MVP 阶段不引入 Alembic）。"""
+    """建表 + 轻量补列迁移（MVP 阶段不引入 Alembic）。
+
+    PostgreSQL 多进程/多实例同时启动时，CREATE TABLE/INDEX 的 IF NOT EXISTS
+    在并发下仍可能因系统目录唯一约束失败；使用会话级 advisory lock 将
+    建表与补列迁移串行化，锁随连接关闭自动释放。
+    """
     if url is not None:
         configure(url)
     from . import models  # noqa: F401  确保模型已注册
 
     engine = get_engine()
-    Base.metadata.create_all(bind=engine)
-    _run_light_migrations(engine)
+    if engine.dialect.name != "postgresql":
+        _init_schema_and_migrate(engine)
+        return
+    lock_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    locked = False
+    try:
+        lock_conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": _M2_INIT_LOCK_KEY})
+        locked = True
+        _init_schema_and_migrate(engine)
+    finally:
+        if locked:
+            try:
+                lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": _M2_INIT_LOCK_KEY}
+                )
+            except Exception:
+                pass
+        lock_conn.close()
 
 
 def get_db() -> Iterator[Session]:
