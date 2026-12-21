@@ -786,45 +786,11 @@ def _compute_funnel(
             reached[step].add(anon_id)
 
     steps: list[dict[str, Any]] = []
-    suppressed_cells = 0
-    # K 抑制：首访 cohort 小样本整组抑制；任一后续步骤人数落在 (0,K) 也整组抑制，
-    # 避免小步骤被直接读出或用可见步骤/总计做差集反推。
-    suppress_all = 0 < visit_users < min_cohort
-    if not suppress_all and min_cohort > 0:
-        for step, _label in FUNNEL_STEPS[1:]:
-            c = len(reached[step])
-            if 0 < c < min_cohort:
-                suppress_all = True
-                break
-    if suppress_all:
-        for step, label in FUNNEL_STEPS:
-            steps.append(
-                {
-                    "step": step,
-                    "label": label,
-                    "users": None,
-                    "raw_users": None,
-                    "conversion_from_visit": None,
-                    "conversion_from_prev": None,
-                    "suppressed": True,
-                }
-            )
-        suppressed_cells = len(FUNNEL_STEPS)
-        return {
-            "visit_users": None,
-            # 被抑制时不返回任何精确人数（含 raw_visit_users / 涉及用户数）
-            "raw_visit_users": None,
-            "steps": steps,
-            "suppressed": True,
-            "suppressed_cells": suppressed_cells,
-        }
+    # K=5 只作用于分组/分桶维度（summary 分组与 funnel daily），整体漏斗与总计始终精确可见。
     prev_count = visit_users
     for step, label in FUNNEL_STEPS:
         count = len(reached[step])
         raw = raw_users.get(step, 0)
-        # 诊断字段 raw_users 同样受 K 保护：落在 (0,K) 时置空，不返回小样本精确人数
-        if 0 < raw < min_cohort:
-            raw = None
         steps.append(
             {
                 "step": step,
@@ -884,13 +850,14 @@ def query_funnel(
         "min_cohort_size": min_cohort,
         "visit_users": overall["visit_users"],
         "steps": overall["steps"],
-        "suppressed": overall["suppressed"],
-        "suppressed_cells": overall["suppressed_cells"],
+        "suppressed": False,
+        "suppressed_dimensions": [],
+        "suppressed_cells": 0,
     }
     if daily:
         days: list[dict[str, Any]] = []
-        total_suppressed_cells = 0
-        any_day_suppressed = False
+        total_days = (date_to - date_from).days + 1
+        daily_suppressed = False
         cursor = date_from
         while cursor <= date_to:
             cohort = _compute_funnel(
@@ -898,38 +865,34 @@ def query_funnel(
                 window_days=window_days,
                 visit_from=cursor,
                 visit_to=cursor,
-                min_cohort=min_cohort,
+                min_cohort=0,
             )
+            cell_counts = [cohort["visit_users"]]
+            for step_row in cohort["steps"]:
+                cell_counts.append(step_row["users"])
+                if step_row.get("raw_users") is not None:
+                    cell_counts.append(step_row["raw_users"])
+            if min_cohort > 0 and any(0 < c < min_cohort for c in cell_counts):
+                # 任一日的任意非零 cell 小于 K：整条 daily 维度隐藏（不保留大小日做差集反推）。
+                daily_suppressed = True
+                break
             days.append(
                 {
                     "date": cursor.isoformat(),
                     "visit_users": cohort["visit_users"],
                     "steps": cohort["steps"],
-                    "suppressed": cohort["suppressed"],
+                    "suppressed": False,
                 }
             )
-            if cohort["suppressed"]:
-                any_day_suppressed = True
-            total_suppressed_cells += cohort["suppressed_cells"]
             cursor += dt.timedelta(days=1)
-        result["daily"] = days
-        if any_day_suppressed:
-            # 互补抑制：任一日队列被抑制时，整体漏斗也整体置空，防止“整体 - 可见日”差集反推。
-            result["visit_users"] = None
+        if daily_suppressed:
+            result["daily"] = []
             result["suppressed"] = True
-            result["steps"] = [
-                {
-                    "step": step,
-                    "label": label,
-                    "users": None,
-                    "raw_users": None,
-                    "conversion_from_visit": None,
-                    "conversion_from_prev": None,
-                    "suppressed": True,
-                }
-                for step, label in FUNNEL_STEPS
-            ]
-        result["suppressed_cells"] = total_suppressed_cells
+            result["suppressed_dimensions"] = ["daily"]
+            # 仅表示隐藏的 cell（日行）数量，不表示人数、不泄露被抑制日样本大小
+            result["suppressed_cells"] = total_days
+        else:
+            result["daily"] = days
     return result
 
 
@@ -955,17 +918,20 @@ def query_summary(
     )
     events = _filter_events(events, filters)
 
-    suppressed_cells = 0
+    def _users(rows: list[Event]) -> int:
+        return len({e.anon_id for e in rows if e.anon_id})
+
+    def _has_small_cell(groups) -> bool:
+        if min_cohort <= 0:
+            return False
+        for rows in groups:
+            users = _users(rows)
+            if 0 < users < min_cohort:
+                return True
+        return False
 
     def _bucket(rows: list[Event]) -> dict[str, Any]:
-        nonlocal suppressed_cells
-        count = len(rows)
-        user_ids = {e.anon_id for e in rows if e.anon_id}
-        users = len(user_ids)
-        if 0 < users < min_cohort:
-            suppressed_cells += 1
-            return {"events": None, "users": None, "suppressed": True}
-        return {"events": count, "users": users, "suppressed": False}
+        return {"events": len(rows), "users": _users(rows), "suppressed": False}
 
     by_name_rows: dict[str, list[Event]] = {}
     by_source_rows: dict[str, list[Event]] = {}
@@ -975,96 +941,61 @@ def query_summary(
         by_source_rows.setdefault(e.source or "unknown", []).append(e)
         utm_rows.setdefault((e.utm_source, e.utm_medium, e.utm_campaign), []).append(e)
 
-    by_name = {name: _bucket(rows) for name, rows in sorted(by_name_rows.items())}
-    by_source = {src: _bucket(rows) for src, rows in sorted(by_source_rows.items())}
-    # 全量 UTM 桶（不做 top-N 截断）：若只返回前 N，小样本尾部桶既不计入抑制，
-    # 又可通过 total - 可见桶之和反推，因此这里返回并参与抑制计算所有桶。
-    top_utm = []
-    for (source, medium, campaign), rows in sorted(
-        utm_rows.items(), key=lambda kv: (-len(kv[1]), kv[0])
-    ):
-        bucket = _bucket(rows)
-        top_utm.append(
-            {
-                "utm_source": source,
-                "utm_medium": medium,
-                "utm_campaign": campaign,
-                **bucket,
-            }
-        )
+    # K 只作用于分组/分桶 cell：任一维度的任意非零 cell（unique users 在 1..K-1）
+    # 小于 K 时，隐藏该维度的整条分解（不保留大 cell 做差集反推），但不影响总计精确可见。
+    by_name_small = _has_small_cell(by_name_rows.values())
+    by_source_small = _has_small_cell(by_source_rows.values())
+    utm_small = _has_small_cell(utm_rows.values())
 
-    # 联合抑制（全表互补）：只要任一分桶落在 (0,K)，或任意两个不同维度单元
-    # （总量 / by_name / by_source / top_utm）的可见计数差落在 (0,K)，就整表置空。
-    # 原因：即使每个可见桶都 >= K，跨维度相减仍可能还原出 <K 的重叠子集
-    # （例如 by_name.visit=10 与 by_source.web=7 相差 3 人）。
-    def _diff_leaks(values: list[int], k: int) -> bool:
-        for i in range(len(values)):
-            for j in range(i + 1, len(values)):
-                diff = abs(values[i] - values[j])
-                if 0 < diff < k:
-                    return True
-        return False
+    by_name = {} if by_name_small else {
+        name: _bucket(rows) for name, rows in sorted(by_name_rows.items())
+    }
+    by_source = {} if by_source_small else {
+        src: _bucket(rows) for src, rows in sorted(by_source_rows.items())
+    }
+    # 全量 UTM 桶（不做 top-N 截断）：全部桶参与该维度小样本判断，正常时全部返回。
+    top_utm: list[dict[str, Any]] = []
+    if not utm_small:
+        for (source, medium, campaign), rows in sorted(
+            utm_rows.items(), key=lambda kv: (-len(kv[1]), kv[0])
+        ):
+            top_utm.append(
+                {
+                    "utm_source": source,
+                    "utm_medium": medium,
+                    "utm_campaign": campaign,
+                    **_bucket(rows),
+                }
+            )
 
-    joint_suppression = suppressed_cells > 0
-    if min_cohort > 0 and not joint_suppression:
-        metric_groups: list[list[int]] = [
-            [len(events), len({e.anon_id for e in events if e.anon_id})]
-        ]
-        group_metrics: list[list[int]] = []
-        for buckets in (by_name.values(), by_source.values(), top_utm):
-            vals: list[int] = []
-            for b in buckets:
-                vals.extend([b["events"], b["users"]])
-            group_metrics.append(vals)
-        # 跨维度比较：把总量组与每一个维度组互相比较；不同维度组之间也互相比较
-        flat_groups = [metric_groups[0]] + group_metrics
-        for i in range(len(flat_groups)):
-            for j in range(i + 1, len(flat_groups)):
-                if _diff_leaks(flat_groups[i] + flat_groups[j], min_cohort):
-                    # 仅当差异来自跨组时才算泄漏；同组内部差集不会还原独立小样本桶
-                    for a in flat_groups[i]:
-                        for b in flat_groups[j]:
-                            if 0 < abs(a - b) < min_cohort:
-                                joint_suppression = True
-                                break
-                        if joint_suppression:
-                            break
-                if joint_suppression:
-                    break
-            if joint_suppression:
-                break
-        # 同一总量/桶同时含 events 与 users 两组指标，组内 events 与 users 差本身
-        # 不代表跨维度；因此上面的跨组检查已覆盖不同维度；若仍需跨指标比较（events vs users
-        # 不构成小样本人数）不影响 K 隐私目标。
+    suppressed_dimensions: list[str] = []
+    hidden_cells = 0
+    if by_name_small:
+        suppressed_dimensions.append("by_name")
+        hidden_cells += len(by_name_rows)
+    if by_source_small:
+        suppressed_dimensions.append("by_source")
+        hidden_cells += len(by_source_rows)
+    if utm_small:
+        # 响应行字段名为 top_utm，同时保留 by_utm 别名便于消费方按维度名识别。
+        suppressed_dimensions.extend(["top_utm", "by_utm"])
+        hidden_cells += len(utm_rows)
 
-    total_cells = len(by_name) + len(by_source) + len(top_utm)
-    if joint_suppression:
-        def _null_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
-            return {"events": None, "users": None, "suppressed": True}
-
-        by_name = {k: _null_bucket(v) for k, v in by_name.items()}
-        by_source = {k: _null_bucket(v) for k, v in by_source.items()}
-        top_utm = [
-            {
-                "utm_source": b["utm_source"],
-                "utm_medium": b["utm_medium"],
-                "utm_campaign": b["utm_campaign"],
-                **_null_bucket(b),
-            }
-            for b in top_utm
-        ]
-        suppressed_cells = total_cells
-    totals_suppressed = joint_suppression
     return {
         "range": {"from": date_from.isoformat(), "to": date_to.isoformat()},
         "filters": {k: v for k, v in filters.items() if v},
         "min_cohort_size": min_cohort,
-        "total_events": None if totals_suppressed else len(events),
-        "unique_users": None if totals_suppressed else len({e.anon_id for e in events if e.anon_id}),
-        "totals_suppressed": totals_suppressed,
-        "joint_suppression": joint_suppression,
+        # 总计数始终精确可见，不因小分组/无 anon 事件/步骤掉 1 人置空。
+        "total_events": len(events),
+        "unique_users": len({e.anon_id for e in events if e.anon_id}),
+        "totals_suppressed": False,
+        # 兼容字段：不再做跨维度联合抑制，仅当有分组维度被隐藏时 suppressed=true。
+        "joint_suppression": False,
+        "suppressed": bool(suppressed_dimensions),
+        "suppressed_dimensions": suppressed_dimensions,
         "by_name": by_name,
         "by_source": by_source,
         "top_utm": top_utm,
-        "suppressed_cells": suppressed_cells,
+        # 仅表示隐藏的 cell（桶行）数量，不表示人数、不泄露被抑制小样本大小。
+        "suppressed_cells": hidden_cells,
     }

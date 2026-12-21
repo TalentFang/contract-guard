@@ -21,10 +21,13 @@
   - 时间基准：一律使用服务端 `Event.created_at`（UTC）；客户端 `occurred_at` 仅存储参考，不参与排序、首访日期、deadline 或日期过滤。Web 在创建任务前 `await` 上报 `upload_start`，保证 `upload_start.created_at < upload_success.created_at`。
   - 区间 ≤180 天；漏斗步骤 `visit → upload_start → upload_success → report_done → paywall_view → unlock`，按匿名用户单调时间窗（`visit` 起 `window_days` 天内）计算；返回每步 `users/raw_users/conversion_from_visit/conversion_from_prev`（`raw_users` 落在 `(0,K)` 时同样置空，不返回小样本精确人数）。
   - `daily=1` 按首次 `visit`（服务端时间）日期分日队列。
-- `GET /api/v1/admin/analytics/summary?...`：`total_events`、`unique_users`、`by_name`、`by_source`、`top_utm`。**不做 top-N 截断**：全部 UTM 桶（含第 11+ 个尾部桶）都返回并参与抑制计算，避免 `total_events - 可见桶之和` 反推小样本尾部桶。任一桶小样本被抑制时顶层总计置空并标 `totals_suppressed:true`。
-- 跨维度联合抑制：当全部维度的分桶单元（by_name/by_source/top_utm 的 events/users，加上 total_events/unique_users）中存在 `(0, K)` 小样本单元，或可见分桶与整体总计之间存在差值落在 `(0, K)`（会把差集反推成小样本人数）时，触发 `joint_suppression:true`，所有分桶与总计全部置空（`suppressed_cells` 为全部单元数），不复出任何小样本精确人数。
-- K 抑制（隐私优先口径，与 `m2-tech-plan.md` 旧“总量/整体仍可见”描述不同，以本节为准）：首访 cohort 或任一后续步骤人数落在 `(0, K)` 时整组抑制（`users/raw_users/conversion=null`，`visit_users=null`）；按日查询任一日被抑制时整体漏斗也置空；summary 任一分桶被抑制或存在跨维度差集 `(0,K)` 时触发联合抑制，`total_events/unique_users` 与全部分桶置空，避免差集反推。
-- 被抑制字段不返回任何精确小样本人数：不返回 `suppressed_visit_users` / `suppressed_users` / 被抑制 `raw_visit_users`；仅返回 `suppressed_cells`（被抑制单元数元信息）与 `suppressed:true`。`0` 人单元不抑制。
+- `GET /api/v1/admin/analytics/summary?...`：`total_events`、`unique_users`、`by_name`、`by_source`、`top_utm`。**不做 top-N 截断**：全部 UTM 桶（含第 11+ 个尾部桶与未归因 `(null,null,null)` 桶）都参与该维度小样本判断，正常时全部返回，避免 `total_events - 可见桶之和` 隐藏尾部小样本。
+- PM 最终 K=5 口径（2026-12-21 复审定稿，只收窄分组/分桶 cell，不再整体置空）：
+  - K 只作用于**分组/分桶 cell**：summary 的 `by_name`、`by_source`、`top_utm`（by_utm）及 funnel `daily=1` 的日行；未知/未归因 `unknown`/`null` 桶同样计入所属维度判断。
+  - **整体漏斗 steps 与 summary 总计数始终精确可见**：`visit_users`、每步 `users/raw_users/conversion_*`、`total_events`、`unique_users` 不因某分组被抑制、无 anon 事件、events/users 差 1-4 或相邻步骤掉 1 人（哪怕 `unlock=2`）而置空；`totals_suppressed` 恒为 `false`（兼容字段），`joint_suppression` 恒为 `false`（兼容字段）。
+  - 任一维度的任意非零 cell（按 unique users 计）落在 `1..K-1`：**整条该维度分解全部隐藏**——`by_name`/`by_source` 返回 `{}`、`top_utm` 返回 `[]`、funnel `daily` 返回 `[]`；顶层返回 `suppressed:true` 与 `suppressed_dimensions`（含 `by_name`/`by_source`/`top_utm`+别名 `by_utm`/`daily`）。不保留同维度大 cell，避免与总计差集反推；`suppressed_cells` 仅表示隐藏的 cell（桶/日行）数量元信息，不是人数，不泄露小 cell 大小。
+  - 某维度全部非零 cell ≥ K（或 0 人/无数据）时该维度正常返回全部行；不同维度独立判断（例如 `by_source` 含 3 人小桶被隐藏，但 `by_name` 各桶均 ≥5 时仍正常显示）；所有非零 cell ≥ K 时即使跨维度差值 1..4 也全部正常显示（以 PM 最终口径为准）。
+  - 不返回任何被抑制小样本精确人数（无 `suppressed_users`/`suppressed_visit_users` 等字段）。
 - 未配置 `ADMIN_TOKEN` 返回 503，口令错误 401，参数错误 400。
 
 ## 配置项（范围自检，生产启动失败/开发告警）

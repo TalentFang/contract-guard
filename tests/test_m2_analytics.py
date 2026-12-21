@@ -435,21 +435,28 @@ def test_admin_funnel_and_summary(client, settings_env):
     assert "anon_u1_0123456789ab" not in json.dumps(summary)
     settings_env.analytics_min_cohort_size = saved_k
     try:
-        # K=5：过滤后 2 人 < K 整组抑制
+        # PM 最终 K=5 口径：整体漏斗 steps 不因过滤后 2 人 < K 置空，仍精确可见
         r = client.get(
             "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
             headers=headers,
         )
-        assert r.json()["steps"][0]["users"] is None
-        # 汇总：存在小样本桶时总计置空，防止差集反推；不返回被抑制小样本精确人数
+        filtered = r.json()
+        assert filtered["steps"][0]["users"] == 2
+        assert filtered["visit_users"] == 2
+        assert filtered["suppressed"] is False and filtered["suppressed_dimensions"] == []
+        # 汇总：总计始终精确可见；by_name 含 unlock=1/upload_start=2 小桶 -> 整维隐藏；
+        # top_utm 两桶 2/4 均 <K -> 整维隐藏；by_source=全部 6 人 >=K -> 正常显示
         r = client.get("/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20", headers=headers)
         summary = r.json()
-        assert summary["total_events"] is None and summary["unique_users"] is None
-        assert summary["totals_suppressed"] is True
-        assert summary["by_name"]["unlock"]["users"] is None  # 1 < K=5 抑制
-        assert summary["by_name"]["unlock"]["suppressed"] is True
-        assert summary["suppressed_cells"] >= 1
-        # 隐私优先：不返回任何被抑制小样本的精确人数
+        assert summary["total_events"] == 14 and summary["unique_users"] == 6
+        assert summary["totals_suppressed"] is False
+        assert summary["suppressed"] is True
+        assert summary["by_name"] == {}
+        assert "by_name" in summary["suppressed_dimensions"]
+        assert summary["top_utm"] == []
+        assert "top_utm" in summary["suppressed_dimensions"]
+        assert summary["by_source"]["web"]["users"] == 6
+        assert summary["by_source"]["web"]["events"] == 14
         assert "suppressed_users" not in summary
         assert "suppressed_visit_users" not in summary
     finally:
@@ -463,13 +470,19 @@ def test_admin_small_cohort_suppression(client, settings_env):
         headers={"X-Admin-Token": "test-admin"},
     )
     data = r.json()
-    assert data["steps"][0]["users"] is None  # 2 < 5 -> 抑制
-    assert all(s["users"] is None for s in data["steps"])
-    assert all(s["raw_users"] is None for s in data["steps"])
-    assert data["visit_users"] is None
-    assert "raw_visit_users" not in data
+    # 整体漏斗始终精确可见（2 人队列各步骤精确）
+    assert data["visit_users"] == 2
+    counts = {step["step"]: step["users"] for step in data["steps"]}
+    assert counts == {
+        "visit": 2, "upload_start": 2, "upload_success": 2,
+        "report_done": 2, "paywall_view": 1, "unlock": 1,
+    }
+    assert all(step["raw_users"] is not None for step in data["steps"])
+    assert data["suppressed"] is False
+    assert data["suppressed_dimensions"] == []
+    assert data["suppressed_cells"] == 0
     assert "suppressed_visit_users" not in data
-    assert data["suppressed_cells"] == 6
+    assert "raw_visit_users" not in data
 
 
 def test_admin_auth_rate_limit_and_query_validation(client, settings_env, monkeypatch):
@@ -613,19 +626,28 @@ def test_qa_k_suppression_no_differencing(client, settings_env):
         headers={"X-Admin-Token": "test-admin"},
     )
     data = r.json()
-    # 12-20 小样本被抑制时整体/其他日汇总也不得泄露可差集反推的精确值
-    assert data["steps"][0]["users"] is None
+    # 整体漏斗保持精确可见（3+7=10），不因某日 3 人小样本置空
+    assert data["visit_users"] == 10
+    assert data["steps"][0]["users"] == 10
+    assert data["steps"][0]["raw_users"] == 10
+    # daily 维度含 12-20 的 3 人小 cell -> 整条 daily 维度隐藏，不保留 7 人日做差集反推
     assert data["suppressed"] is True
-    by_date = {d["date"]: d for d in data["daily"]}
-    assert by_date["2026-12-20"]["visit_users"] is None and by_date["2026-12-20"]["suppressed"] is True
-    assert by_date["2026-12-21"]["visit_users"] == 7  # 单独 >=K 的日可见，但整体已置空无法差集反推小样本日
+    assert data["suppressed_dimensions"] == ["daily"]
+    assert data["daily"] == []
+    assert "suppressed_visit_users" not in data
+    assert "suppressed_users" not in data
     r = client.get(
         "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
         headers={"X-Admin-Token": "test-admin"},
     )
     s = r.json()
-    assert s["totals_suppressed"] is True
-    assert s["total_events"] is None and s["unique_users"] is None
+    # 总计精确可见；所有分组维度均含 3 人小桶 -> 各维度整维隐藏
+    assert s["total_events"] == 3 and s["unique_users"] == 3
+    assert s["totals_suppressed"] is False
+    assert s["suppressed"] is True
+    assert s["by_name"] == {} and s["by_source"] == {} and s["top_utm"] == []
+    assert set(s["suppressed_dimensions"]) >= {"by_name", "by_source", "top_utm"}
+    assert "suppressed_users" not in s and "suppressed_visit_users" not in s
 
 
 def test_qa_admin_audit_and_no_store(client):
@@ -795,7 +817,7 @@ def test_qa_audit_failure_fails_closed_and_hash_length(client, monkeypatch):
 
 
 def test_qa_summary_k_suppression_no_exact_small_counts(client, settings_env):
-    # 小来源 3 人 + 大来源 7 人：小桶人数/比率置空，总计置空防止差集反推，不返回被抑制人数
+    # 小来源 3 人 + 大来源 7 人：by_source 整维隐藏，总计/整体仍精确可见
     for i in range(3):
         _insert_event(name="visit", anon_id=f"anon_ss_{i:02d}_0123456789", created_at=dt.datetime(2026, 12, 20, 12, 0, 0), event_id=f"evt_ss_{i}", source="miniprogram")
     for i in range(7):
@@ -805,21 +827,23 @@ def test_qa_summary_k_suppression_no_exact_small_counts(client, settings_env):
         headers={"X-Admin-Token": "test-admin"},
     )
     s = r.json()
-    assert s["totals_suppressed"] is True
-    assert s["total_events"] is None and s["unique_users"] is None
-    assert s["joint_suppression"] is True
-    assert s["by_source"]["miniprogram"]["users"] is None and s["by_source"]["miniprogram"]["suppressed"] is True
-    # 联合抑制：存在小桶时所有维度均置空，避免 by_name.visit=10 - by_source.web=7 反推 3 人
-    assert s["by_source"]["web"]["users"] is None and s["by_source"]["web"]["suppressed"] is True
-    assert s["by_name"]["visit"]["users"] is None and s["by_name"]["visit"]["events"] is None
-    assert s["suppressed_cells"] >= 1
+    assert s["total_events"] == 10 and s["unique_users"] == 10
+    assert s["totals_suppressed"] is False and s["joint_suppression"] is False
+    assert s["suppressed"] is True
+    assert s["suppressed_dimensions"] == ["by_source"]
+    # 整条 by_source 维度隐藏：大桶 web 也不保留，避免 10-7 反推 3 人
+    assert s["by_source"] == {}
+    assert s["suppressed_cells"] == 2  # 仅隐藏 cell 数量
+    # 其他维度无小样本，正常显示
+    assert s["by_name"]["visit"]["users"] == 10 and s["by_name"]["visit"]["events"] == 10
+    assert len(s["top_utm"]) == 1 and s["top_utm"][0]["users"] == 10
     assert "suppressed_users" not in s
     assert "suppressed_visit_users" not in s
 
 
 def test_qa_summary_all_utm_buckets_no_topn_truncation_leak(client, settings_env):
     # 10 个 5 人大 UTM 桶 + 第 11 个 2 人小尾部桶：
-    # 若 top_utm 仅返回前 10，则 total_events(52) - top_utm 可见和(50) 可反推小桶 2 人。
+    # 全部桶（含尾部）都参与判断，尾部小样本使 top_utm 整维隐藏，总计仍精确可见。
     base = dt.datetime(2026, 12, 20, 9, 0, 0)
     seq = 0
     for b in range(10):
@@ -848,14 +872,16 @@ def test_qa_summary_all_utm_buckets_no_topn_truncation_leak(client, settings_env
         headers={"X-Admin-Token": "test-admin"},
     )
     s = r.json()
-    # 小尾部桶必须计入抑制，且全部返回桶（不截断）均置空，总计置空
-    assert len(s["top_utm"]) == 11, "top_utm 不应只保留前 10 个桶"
-    assert s["joint_suppression"] is True and s["totals_suppressed"] is True
-    assert s["total_events"] is None and s["unique_users"] is None
-    assert s["by_name"]["visit"]["events"] is None and s["by_name"]["visit"]["users"] is None
-    assert all(b["events"] is None and b["users"] is None and b["suppressed"] is True for b in s["top_utm"])
-    assert any(b["utm_source"] == "tail-small" for b in s["top_utm"])
-    # K=0 时不做抑制且仍然返回全部 11 个桶
+    assert s["total_events"] == 52 and s["unique_users"] == 52
+    assert s["totals_suppressed"] is False
+    assert s["suppressed"] is True
+    assert "top_utm" in s["suppressed_dimensions"] and "by_utm" in s["suppressed_dimensions"]
+    assert s["top_utm"] == []  # 整条 UTM 维度隐藏，不泄露尾部 2 人或任何大桶
+    assert s["suppressed_cells"] == 11  # 隐藏 cell 数量，非人数
+    # 其他维度无小样本正常显示
+    assert s["by_name"]["visit"]["users"] == 52
+    assert s["by_source"]["web"]["users"] == 52
+    # K=0 时不做抑制且返回全部 11 个桶（含尾部 2 人），不截断
     saved_k = settings_env.analytics_min_cohort_size
     settings_env.analytics_min_cohort_size = 0
     try:
@@ -865,6 +891,7 @@ def test_qa_summary_all_utm_buckets_no_topn_truncation_leak(client, settings_env
         )
         s0 = r0.json()
         assert len(s0["top_utm"]) == 11
+        assert s0["suppressed"] is False and s0["suppressed_dimensions"] == []
         assert s0["total_events"] == 52
         assert any(b["utm_source"] == "tail-small" and b["users"] == 2 for b in s0["top_utm"])
     finally:
@@ -872,9 +899,7 @@ def test_qa_summary_all_utm_buckets_no_topn_truncation_leak(client, settings_env
 
 
 def test_qa_summary_joint_suppression_blocks_cross_dimension_difference(client, settings_env):
-    # 7 个 web + 3 个 miniprogram，event name 均为 visit：
-    # by_name.visit=10、by_source.web=7、by_source.miniprogram=3（被抑制）。
-    # 若不联合抑制，10 - 7 = 3 可反推出被抑制的小样本人数。
+    # 7 个 web + 3 个 miniprogram：by_source 整维隐藏；by_name/top_utm 无小桶正常；总计精确可见
     for i in range(7):
         _insert_event(name="visit", anon_id=f"anon_cd_w{i:02d}_0123456789", created_at=dt.datetime(2026, 12, 20, 10, 0, 0), event_id=f"evt_cd_w{i}", source="web")
     for i in range(3):
@@ -884,18 +909,16 @@ def test_qa_summary_joint_suppression_blocks_cross_dimension_difference(client, 
         headers={"X-Admin-Token": "test-admin"},
     )
     s = r.json()
-    assert s["joint_suppression"] is True and s["totals_suppressed"] is True
-    assert s["total_events"] is None and s["unique_users"] is None
-    for bucket in list(s["by_name"].values()) + list(s["by_source"].values()) + s["top_utm"]:
-        assert bucket["users"] is None and bucket["events"] is None and bucket["suppressed"] is True
-    assert s["by_name"]["visit"]["users"] is None  # 10 也不得返回，防止 10-7
-    assert s["by_source"]["web"]["users"] is None
+    assert s["total_events"] == 10 and s["unique_users"] == 10
+    assert s["totals_suppressed"] is False and s["joint_suppression"] is False
+    assert s["suppressed"] is True and s["suppressed_dimensions"] == ["by_source"]
+    assert s["by_source"] == {}
+    assert s["by_name"]["visit"]["users"] == 10
+    assert s["top_utm"][0]["users"] == 10
 
 
 def test_qa_summary_joint_suppression_cross_dim_without_small_bucket(client, settings_env):
-    # 所有单维度桶都 >= K，但跨维度差值为 3（<K）：
-    # 5 个 other 用户有 visit+report，5 个 web 用户有 visit+report，2 个 web 用户仅 visit。
-    # by_name.report=10 人，by_source.web=7 人，差值 3 可被差集推断，仍需联合抑制。
+    # 所有单维度桶都 >= K：所有维度正常显示，不因跨维度差集（10-7=3）置空总计
     seq = []
     for i in range(5):
         seq.append(("visit", f"anon_xo_v{i}_0123456789", "other", "evt_xo_v" + str(i)))
@@ -916,10 +939,177 @@ def test_qa_summary_joint_suppression_cross_dim_without_small_bucket(client, set
         headers={"X-Admin-Token": "test-admin"},
     )
     s = r.json()
-    # 无任何 <K 单桶（by_source: web=7, other=5; by_name: visit=12, report=10），但 10-7=3 跨维度差集泄漏
-    assert s["joint_suppression"] is True
-    assert s["total_events"] is None and s["unique_users"] is None
-    for bucket in list(s["by_name"].values()) + list(s["by_source"].values()) + s["top_utm"]:
-        assert bucket["users"] is None and bucket["events"] is None and bucket["suppressed"] is True
+    assert s["total_events"] == 22 and s["unique_users"] == 12
+    assert s["totals_suppressed"] is False
+    assert s["suppressed"] is False and s["suppressed_dimensions"] == []
+    assert s["by_name"]["visit"]["users"] == 12 and s["by_name"]["report"]["users"] == 10
+    assert s["by_source"]["web"]["users"] == 7 and s["by_source"]["other"]["users"] == 5
+    assert len(s["top_utm"]) == 1 and s["top_utm"][0]["users"] == 12
 
 
+# ── PM 最终 K=5 口径回归（只收窄分组/分桶 cell，总计/整体漏斗始终精确） ──
+
+
+def test_pm_k5_large_cohort_overall_funnel_and_summary_totals_visible(client, settings_env):
+    # 100 visit / 99 upload_start~paywall_view / 2 unlock：整体漏斗与 summary 总计必须精确可见
+    base = dt.datetime(2026, 12, 20, 8, 0, 0)
+    for i in range(100):
+        _insert_event(name="visit", anon_id=f"anon_pm_{i:03d}_0123456789", created_at=base + dt.timedelta(seconds=i), event_id=f"evt_pm_visit_{i:03d}", source="web")
+    for i in range(99):
+        for j, name in enumerate(["upload_start", "upload_success", "report_done", "paywall_view"]):
+            _insert_event(
+                name=name,
+                anon_id=f"anon_pm_{i:03d}_0123456789",
+                created_at=base + dt.timedelta(hours=1, seconds=i * 10 + j),
+                event_id=f"evt_pm_{name}_{i:03d}",
+                source="web",
+            )
+    for i in range(2):
+        _insert_event(
+            name="unlock",
+            anon_id=f"anon_pm_{i:03d}_0123456789",
+            created_at=base + dt.timedelta(hours=2, seconds=i),
+            event_id=f"evt_pm_unlock_{i:03d}",
+            source="web",
+        )
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&window_days=7",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    assert data["visit_users"] == 100
+    counts = {s["step"]: s["users"] for s in data["steps"]}
+    assert counts == {
+        "visit": 100, "upload_start": 99, "upload_success": 99,
+        "report_done": 99, "paywall_view": 99, "unlock": 2,
+    }
+    assert data["suppressed"] is False  # 未请求 daily，无分组维度
+    for step in data["steps"]:
+        assert step["users"] is not None and step["conversion_from_visit"] is not None
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["total_events"] == 100 + 99 * 4 + 2
+    assert s["unique_users"] == 100
+    assert s["totals_suppressed"] is False
+    assert s["by_source"]["web"]["users"] == 100
+    assert len(s["top_utm"]) == 1 and s["top_utm"][0]["users"] == 100
+    # by_name 含 unlock=2 小桶 -> 该维度整维隐藏，但总计/其他维度仍可见
+    assert s["by_name"] == {}
+    assert s["suppressed"] is True and s["suppressed_dimensions"] == ["by_name"]
+    assert "suppressed_users" not in s and "suppressed_visit_users" not in s
+
+
+def test_pm_k5_no_anon_and_unattributed_events_do_not_suppress_totals(client, settings_env):
+    # 3 条无 anon 事件：不得因小样本/无 anon 触发整体置空
+    for i in range(3):
+        _insert_event(name="visit", anon_id=None, created_at=dt.datetime(2026, 12, 20, 9, 0, i), event_id=f"evt_pm_noanon_{i}", source="web")
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    assert data["visit_users"] == 0
+    assert all(step["users"] == 0 for step in data["steps"])
+    assert data["suppressed"] is False
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["total_events"] == 3 and s["unique_users"] == 0
+    assert s["totals_suppressed"] is False and s["suppressed"] is False
+    assert s["by_name"]["visit"]["events"] == 3 and s["by_name"]["visit"]["users"] == 0
+    assert s["by_source"]["web"]["events"] == 3 and s["by_source"]["web"]["users"] == 0
+    assert len(s["top_utm"]) == 1 and s["top_utm"][0]["users"] == 0
+    # 再加 3 条未归因（source=unknown、无 UTM）但有 anon 的事件：
+    # 总计仍精确可见；unknown cell 3 人 <K 计为该维度小样本 -> 仅 by_source 整维隐藏
+    for i in range(3):
+        _insert_event(name="visit", anon_id=f"anon_pm_unk_{i}_0123456789", created_at=dt.datetime(2026, 12, 20, 10, 0, i), event_id=f"evt_pm_unk_{i}", source="unknown")
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    assert data["visit_users"] == 3 and data["steps"][0]["users"] == 3
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["total_events"] == 6 and s["unique_users"] == 3
+    assert s["totals_suppressed"] is False
+    assert s["suppressed"] is True
+    assert set(s["suppressed_dimensions"]) >= {"by_name", "by_source", "top_utm"}
+    assert s["by_source"] == {}
+    assert s["by_name"] == {} and s["top_utm"] == []
+
+
+def test_pm_k5_by_source_small_cell_hides_whole_dimension_keeps_overall(client, settings_env):
+    base = dt.datetime(2026, 12, 20, 12, 0, 0)
+    for i in range(3):
+        _insert_event(name="visit", anon_id=f"anon_pm_srcm_{i}_0123456789", created_at=base + dt.timedelta(seconds=i), event_id=f"evt_pm_srcm_{i}", source="miniprogram")
+    for i in range(7):
+        _insert_event(name="visit", anon_id=f"anon_pm_srcw_{i}_0123456789", created_at=base + dt.timedelta(seconds=10 + i), event_id=f"evt_pm_srcw_{i}", source="web")
+    for i in range(7):
+        _insert_event(name="upload_start", anon_id=f"anon_pm_srcw_{i}_0123456789", created_at=base + dt.timedelta(minutes=1, seconds=i), event_id=f"evt_pm_srcw_up_{i}", source="web")
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    assert data["visit_users"] == 10
+    counts = {s["step"]: s["users"] for s in data["steps"]}
+    assert counts["visit"] == 10 and counts["upload_start"] == 7
+    assert data["suppressed"] is False
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["total_events"] == 17 and s["unique_users"] == 10
+    assert s["totals_suppressed"] is False
+    assert s["suppressed"] is True
+    assert "by_source" in s["suppressed_dimensions"]
+    assert s["by_source"] == {}  # 大桶 web 也一并隐藏，不留下 10-7=3 残差
+    assert s["by_name"]["visit"]["users"] == 10 and s["by_name"]["upload_start"]["users"] == 7
+    assert len(s["top_utm"]) == 1 and s["top_utm"][0]["users"] == 10
+
+
+def test_pm_k5_no_small_cells_returns_all_dimensions_without_truncation(client, settings_env):
+    # 11 个 UTM 桶，每桶 5 人（均 >=K）：所有维度正常显示，top_utm 全部 11 桶不截断
+    base = dt.datetime(2026, 12, 20, 9, 0, 0)
+    seq = 0
+    for b in range(11):
+        for u in range(5):
+            _insert_event(
+                name="visit",
+                anon_id=f"anon_pm_b{b:02d}_{u:02d}_0123456789",
+                created_at=base + dt.timedelta(seconds=seq),
+                event_id=f"evt_pm_b{b:02d}_{u}",
+                source="web",
+                utm_source=f"net{b:02d}",
+            )
+            seq += 1
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["total_events"] == 55 and s["unique_users"] == 55
+    assert s["totals_suppressed"] is False and s["suppressed"] is False
+    assert s["suppressed_dimensions"] == [] and s["suppressed_cells"] == 0
+    assert len(s["top_utm"]) == 11
+    assert all(row["users"] == 5 and row["events"] == 5 and row["suppressed"] is False for row in s["top_utm"])
+    assert {row["utm_source"] for row in s["top_utm"]} == {f"net{b:02d}" for b in range(11)}
+    assert s["by_name"]["visit"]["users"] == 55
+    assert s["by_source"]["web"]["users"] == 55
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&daily=1",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    assert data["visit_users"] == 55 and data["suppressed"] is False
+    assert len(data["daily"]) == 1 and data["daily"][0]["visit_users"] == 55
