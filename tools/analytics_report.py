@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
             conv = "" if step["conversion_from_visit"] is None else f" 累计转化 {step['conversion_from_visit']:.1%}"
             print(f"  {step['step']:<16} {step['label']:<6} {users}{raw}{conv}")
         if data.get("suppressed_cells"):
-            print(f"已抑制 {data['suppressed_cells']} 个小样本单元（涉及 {data['suppressed_visit_users']} 名用户）")
+            print(f"已抑制 {data['suppressed_cells']} 个小样本单元（小样本人数不返回）")
         if "daily" in data:
             print("按日：")
             for day in data["daily"]:
@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"  {item['utm_source']}/{item['utm_medium']}/{item['utm_campaign']} events={item['events']} users={item['users']}")
         if data.get("suppressed_cells"):
-            print(f"已抑制 {data['suppressed_cells']} 个小样本单元（涉及 {data['suppressed_users']} 名用户）")
+            print(f"已抑制 {data['suppressed_cells']} 个小样本单元（小样本人数不返回）")
     return 0
 
 

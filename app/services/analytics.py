@@ -374,10 +374,35 @@ def _same_origin(origin: str, request) -> bool:
     return parsed.scheme.lower() == base.scheme.lower() and parsed.netloc.lower() == base.netloc.lower()
 
 
+def _valid_extension_origin(origin: str, settings) -> bool:
+    """仅接受格式合法的扩展 Origin，并支持可选的扩展 ID 白名单。
+
+    chrome-extension ID 固定 32 位 a-p；moz-extension 为 UUID。
+    若配置 ANALYTICS_EXTENSION_IDS（逗号分隔），则仅这些 ID 记为 extension。
+    """
+    parsed = urlsplit(origin)
+    if parsed.scheme == "chrome-extension":
+        host = parsed.netloc.lower()
+        if not parsed.path and re.fullmatch(r"[a-p]{32}", host) is None:
+            return False
+    elif parsed.scheme == "moz-extension":
+        host = parsed.netloc.lower()
+        if not parsed.path and re.fullmatch(r"[0-9a-f-]{36}", host) is None:
+            return False
+    else:
+        return False
+    allowed = {
+        x.strip().lower()
+        for x in (getattr(settings, "analytics_extension_ids", "") or "").split(",")
+        if x.strip()
+    }
+    return not allowed or host in allowed
+
+
 def derive_source(request, settings, associated_job: Job | None = None) -> str:
     """服务端推导事件来源，忽略客户端 JSON 里的 source（防伪造）。"""
     origin = (request.headers.get("origin") or "").strip()
-    if origin.startswith("chrome-extension://") or origin.startswith("moz-extension://"):
+    if origin and _valid_extension_origin(origin, settings):
         return "extension"
     if origin:
         configured = {
@@ -704,9 +729,9 @@ def _compute_funnel(
         if e.anon_id:
             by_user.setdefault(e.anon_id, []).append(e)
     def _event_time(e: Event) -> dt.datetime:
-        # 统一按事件发生时间排序：客户端 occurred_at 使 upload_start 先于服务端 upload_success，
-        # 避免异步上报到达顺序导致漏斗断链；服务端权威事件在写入时也记录 occurred_at。
-        return e.occurred_at or e.created_at
+        # 服务端权威时间：漏斗排序、首访日期与 window deadline 一律使用 created_at；
+        # 客户端 occurred_at 仅作参考字段存储，不参与任何漏斗计算。
+        return e.created_at
 
     for items in by_user.values():
         items.sort(key=lambda e: (_event_time(e), e.id or 0))
@@ -752,7 +777,6 @@ def _compute_funnel(
 
     steps: list[dict[str, Any]] = []
     suppressed_cells = 0
-    suppressed_visit_users = 0
     # K 抑制：首访 cohort 小样本整组抑制；任一后续步骤人数落在 (0,K) 也整组抑制，
     # 避免小步骤被直接读出或用可见步骤/总计做差集反推。
     suppress_all = 0 < visit_users < min_cohort
@@ -776,19 +800,21 @@ def _compute_funnel(
                 }
             )
         suppressed_cells = len(FUNNEL_STEPS)
-        suppressed_visit_users = visit_users
         return {
             "visit_users": None,
-            "raw_visit_users": visit_users,
+            # 被抑制时不返回任何精确人数（含 raw_visit_users / 涉及用户数）
+            "raw_visit_users": None,
             "steps": steps,
             "suppressed": True,
             "suppressed_cells": suppressed_cells,
-            "suppressed_visit_users": suppressed_visit_users,
         }
     prev_count = visit_users
     for step, label in FUNNEL_STEPS:
         count = len(reached[step])
         raw = raw_users.get(step, 0)
+        # 诊断字段 raw_users 同样受 K 保护：落在 (0,K) 时置空，不返回小样本精确人数
+        if 0 < raw < min_cohort:
+            raw = None
         steps.append(
             {
                 "step": step,
@@ -807,7 +833,6 @@ def _compute_funnel(
         "steps": steps,
         "suppressed": False,
         "suppressed_cells": 0,
-        "suppressed_visit_users": 0,
     }
 
 
@@ -851,12 +876,10 @@ def query_funnel(
         "steps": overall["steps"],
         "suppressed": overall["suppressed"],
         "suppressed_cells": overall["suppressed_cells"],
-        "suppressed_visit_users": overall["suppressed_visit_users"],
     }
     if daily:
         days: list[dict[str, Any]] = []
         total_suppressed_cells = 0
-        total_suppressed_users = 0
         any_day_suppressed = False
         cursor = date_from
         while cursor <= date_to:
@@ -878,7 +901,6 @@ def query_funnel(
             if cohort["suppressed"]:
                 any_day_suppressed = True
             total_suppressed_cells += cohort["suppressed_cells"]
-            total_suppressed_users += cohort["suppressed_visit_users"]
             cursor += dt.timedelta(days=1)
         result["daily"] = days
         if any_day_suppressed:
@@ -898,7 +920,6 @@ def query_funnel(
                 for step, label in FUNNEL_STEPS
             ]
         result["suppressed_cells"] = total_suppressed_cells
-        result["suppressed_visit_users"] = total_suppressed_users
     return result
 
 
@@ -925,7 +946,6 @@ def query_summary(
     events = _filter_events(events, filters)
 
     suppressed_cells = 0
-    suppressed_users_set: set[str] = set()
 
     def _bucket(rows: list[Event]) -> dict[str, Any]:
         nonlocal suppressed_cells
@@ -934,7 +954,6 @@ def query_summary(
         users = len(user_ids)
         if 0 < users < min_cohort:
             suppressed_cells += 1
-            suppressed_users_set.update(user_ids)
             return {"events": None, "users": None, "suppressed": True}
         return {"events": count, "users": users, "suppressed": False}
 
@@ -974,5 +993,4 @@ def query_summary(
         "by_source": by_source,
         "top_utm": top_utm,
         "suppressed_cells": suppressed_cells,
-        "suppressed_users": len(suppressed_users_set),
     }

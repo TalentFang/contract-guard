@@ -140,7 +140,7 @@ def admin_funnel(request: Request, session: Session = Depends(db.get_db)) -> dic
         )
     except analytics_service.AnalyticsQueryError as exc:
         raise HTTPException(400, str(exc)) from exc
-    record_admin_query(
+    audited = record_admin_query(
         session,
         action="analytics.funnel",
         token=request.headers.get("x-admin-token") or "",
@@ -152,6 +152,8 @@ def admin_funnel(request: Request, session: Session = Depends(db.get_db)) -> dic
             **{k: v for k, v in filters.items() if v},
         },
     )
+    if not audited:
+        raise HTTPException(503, "审计写入失败，查询已拒绝")
     return result
 
 
@@ -171,7 +173,7 @@ def admin_summary(request: Request, session: Session = Depends(db.get_db)) -> di
         )
     except analytics_service.AnalyticsQueryError as exc:
         raise HTTPException(400, str(exc)) from exc
-    record_admin_query(
+    audited = record_admin_query(
         session,
         action="analytics.summary",
         token=request.headers.get("x-admin-token") or "",
@@ -181,4 +183,6 @@ def admin_summary(request: Request, session: Session = Depends(db.get_db)) -> di
             **{k: v for k, v in filters.items() if v},
         },
     )
+    if not audited:
+        raise HTTPException(503, "审计写入失败，查询已拒绝")
     return result

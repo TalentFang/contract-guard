@@ -29,7 +29,8 @@ class AnalyticsAuditLog(Base):
 
 
 def actor_hash(token: str) -> str:
-    return hashlib.sha256(("analytics-admin:" + token).encode("utf-8")).hexdigest()[:16]
+    # 128bit 摘要（32 hex），列宽 String(32)；不存明文口令
+    return hashlib.sha256(("analytics-admin:" + token).encode("utf-8")).hexdigest()[:32]
 
 
 def record_admin_query(
@@ -38,8 +39,8 @@ def record_admin_query(
     action: str,
     token: str,
     params: dict[str, Any],
-) -> None:
-    """写入审计记录；失败仅记录异常类型，不影响查询响应，不记录 token。"""
+) -> bool:
+    """写入审计记录；失败记录异常类型并返回 False（调用方应失败关闭，不静默放行查询）。"""
     try:
         row = AnalyticsAuditLog(
             action=action,
@@ -48,12 +49,14 @@ def record_admin_query(
         )
         session.add(row)
         session.commit()
+        return True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("analytics audit skipped: %s", type(exc).__name__)
+        logger.warning("analytics audit write failed: %s", type(exc).__name__)
         try:
             session.rollback()
         except Exception:  # noqa: BLE001
             pass
+        return False
 
 
 def cleanup_expired_audits(settings=None) -> int:

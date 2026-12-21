@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     analytics_min_cohort_size: int = 5
     analytics_funnel_window_days: int = 7
     analytics_anon_rotate_days: int = 180
+    # 可选扩展 ID 白名单（逗号分隔，chrome-extension ID 32 位 a-p / moz-extension UUID）；空=仅校验格式
+    analytics_extension_ids: str = ""
     events_max_body_bytes: int = 16384
     event_cleanup_batch_size: int = 500
 
@@ -174,6 +176,12 @@ def _analytics_config_problems(settings: Settings) -> list[str]:
     for name, value, low, high in checks:
         if not isinstance(value, int) or value < low or value > high:
             problems.append(f"{name} 超出允许范围 {low}..{high}")
+    ext_ids = [x.strip().lower() for x in (settings.analytics_extension_ids or "").split(",") if x.strip()]
+    import re as _re
+    for ext_id in ext_ids:
+        if _re.fullmatch(r"[a-p]{32}", ext_id) is None and _re.fullmatch(r"[0-9a-f-]{36}", ext_id) is None:
+            problems.append("ANALYTICS_EXTENSION_IDS 含非法扩展 ID")
+            break
     return problems
 
 
