@@ -19,7 +19,7 @@
 - 管理员查询均要求 `X-Admin-Token`，响应带 `Cache-Control: no-store`，并写入脱敏审计表 `analytics_audit_logs`（仅动作、查询参数、口令 sha256 摘要前 32 hex/128bit，不存明文口令/IP）；审计写入失败时查询失败关闭返回 503，不静默放行；审计按 `AUDIT_RETENTION_DAYS`（默认 180 天）清理。
 - `GET /api/v1/admin/analytics/funnel?date_from=&date_to=&window_days=7&daily=1&source=&utm_source=&utm_medium=&utm_campaign=`
   - 时间基准：一律使用服务端 `Event.created_at`（UTC）；客户端 `occurred_at` 仅存储参考，不参与排序、首访日期、deadline 或日期过滤。Web 在创建任务前 `await` 上报 `upload_start`，保证 `upload_start.created_at < upload_success.created_at`。
-  - 区间 ≤180 天；漏斗步骤 `visit → upload_start → upload_success → report_done → paywall_view → unlock`，按匿名用户单调时间窗（`visit` 起 `window_days` 天内）计算；返回每步 `users/raw_users/conversion_from_visit/conversion_from_prev`（`raw_users` 落在 `(0,K)` 时同样置空，不返回小样本精确人数）。
+  - 区间 ≤180 天；漏斗步骤 `visit → upload_start → upload_success → report_done → paywall_view → unlock`，按匿名用户单调时间窗（`visit` 起 `window_days` 天内）计算；返回每步 `users/raw_users/conversion_from_visit/conversion_from_prev`；K=5 只作用于分组/分桶 cell，整体漏斗 steps 与 `raw_users` 始终精确可见，不因某步骤/某分组人数小于 K 而置空。
   - `daily=1` 按首次 `visit`（服务端时间）日期分日队列。
 - `GET /api/v1/admin/analytics/summary?...`：`total_events`、`unique_users`、`by_name`、`by_source`、`top_utm`。**不做 top-N 截断**：全部 UTM 桶（含第 11+ 个尾部桶与未归因 `(null,null,null)` 桶）都参与该维度小样本判断，正常时全部返回，避免 `total_events - 可见桶之和` 隐藏尾部小样本。
 - PM 最终 K=5 口径（2026-12-21 复审定稿，只收窄分组/分桶 cell，不再整体置空）：
@@ -35,7 +35,7 @@
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `EVENT_RETENTION_DAYS` | 180 | Event 留存天数（1..3650） |
-| `AUDIT_RETENTION_DAYS` | 180 | 预留 A 线审计留存（1..3650） |
+| `AUDIT_RETENTION_DAYS` | 180 | A/B 审计日志留存天数（1..3650） |
 | `ANALYTICS_MIN_COHORT_SIZE` | 5 | 最小队列样本（0..1000；0 关闭抑制并产生告警） |
 | `ANALYTICS_FUNNEL_WINDOW_DAYS` | 7 | 漏斗默认窗口（1..30） |
 | `ANALYTICS_ANON_ROTATE_DAYS` | 180 | 匿名 ID 轮换提示（1..3650） |
