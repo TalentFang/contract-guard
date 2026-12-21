@@ -17,7 +17,7 @@ from .. import db
 from ..config import Settings, get_settings
 from ..models import Job, Report, utcnow
 from ..normalize import MIN_QUOTE_CHARS, normalize_level, normalize_text, verify_quote
-from ..parse import PageText, ParseError, extract_pages
+from ..parse import PageText, ParseError, extract_pages, truncate_pages
 from ..rules import Rule, detect_scenario, load_rules, match_rules, rules_by_id
 from ..schemas import TextPayload
 from ..split import Clause, split_clauses
@@ -69,7 +69,7 @@ def _pages_from_payload(payload: dict[str, Any] | None, settings: Settings) -> l
     ]
     if not pages:
         raise ParseError("text_payload 中没有有效文字")
-    return pages
+    return truncate_pages(pages, settings)
 
 
 def _pages_from_files(job: Job, settings: Settings) -> list[PageText]:
@@ -89,7 +89,7 @@ def _pages_from_files(job: Job, settings: Settings) -> list[PageText]:
             raise ParseError(f"合同页数超过上限（最多 {settings.max_pages} 页）")
     if not pages:
         raise ParseError("未从文件中提取到任何文字")
-    return pages
+    return truncate_pages(pages, settings)
 
 
 def _finding_from_hit(hit: Any) -> dict[str, Any]:

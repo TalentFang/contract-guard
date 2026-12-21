@@ -42,6 +42,10 @@ _ZERO_WIDTH_OPS = {
     _sre.ASSERT,
     _sre.ASSERT_NOT,
 }
+# lookaround（前瞻/后顾）默认禁止，仅允许显式审计过的例外。
+LOOKAROUND_EXCEPTIONS: dict[str, str] = {
+    r"(?<!不)保证续保": "规则 B03：定长否定后顾，仅排除“不保证续保”，已审计",
+}
 
 
 def _iter_ops(sub: Iterable[tuple[Any, Any]]) -> Iterable[tuple[Any, Any]]:
@@ -214,6 +218,62 @@ def _has_overlapping_branch(sub: Iterable[tuple[Any, Any]]) -> bool:
     return False
 
 
+def _contains_lookaround(sub: Iterable[tuple[Any, Any]]) -> bool:
+    for op, av in _iter_ops(sub):
+        if op in (_sre.ASSERT, _sre.ASSERT_NOT):
+            return True
+        if any(_contains_lookaround(child) for child in _subparts(op, av)):
+            return True
+    return False
+
+
+def _is_broad_single_atom(body: Any) -> bool:
+    """判断重复主体是否是单个“宽字符”原子（. / \w / 字符类等）。"""
+    tokens = [(op, av) for op, av in _iter_ops(body) if op != _sre.AT]
+    if len(tokens) != 1:
+        return False
+    op, av = tokens[0]
+    if op in (_sre.ANY, _sre.CATEGORY, _sre.NOT_LITERAL):
+        return True
+    if op == _sre.IN:
+        return any(iop == _sre.NEGATE for iop, _iav in av)
+    if op == _sre.SUBPATTERN:
+        return _is_broad_single_atom(av[3])
+    return False
+
+
+def _contains_overlap_repeat(sub: Iterable[tuple[Any, Any]]) -> bool:
+    for op, av in _iter_ops(sub):
+        if op in _REPEAT_OPS:
+            max_repeat = av[1]
+            if max_repeat == _UNBOUNDED or (
+                isinstance(max_repeat, int) and max_repeat >= 2
+            ):
+                return True
+        if any(_contains_overlap_repeat(child) for child in _subparts(op, av)):
+            return True
+    return False
+
+
+def _has_wildcard_then_overlap_repeat(sub: Iterable[tuple[Any, Any]]) -> bool:
+    """禁 `.*`/`.+` 等无界宽通配后接可重叠重复（如 `.*a+`、`.*(?:ab)+`）。"""
+    tokens = list(_iter_ops(sub))
+    for idx, (op, av) in enumerate(tokens):
+        if op not in _REPEAT_OPS or av[1] != _UNBOUNDED:
+            continue
+        if not _is_broad_single_atom(av[2]):
+            continue
+        for later_op, later_av in tokens[idx + 1 :]:
+            if later_op in _REPEAT_OPS:
+                if _contains_overlap_repeat([(later_op, later_av)]):
+                    return True
+            elif any(
+                _contains_overlap_repeat(child) for child in _subparts(later_op, later_av)
+            ):
+                return True
+    return False
+
+
 def regex_safety_issues(pattern: str) -> list[str]:
     """返回正则违反静态安全禁令的原因列表（空列表表示通过）。"""
     if not isinstance(pattern, str) or not pattern.strip():
@@ -225,8 +285,12 @@ def regex_safety_issues(pattern: str) -> list[str]:
     issues: list[str] = []
     if _contains_backref(parsed):
         issues.append("禁止回溯引用")
+    if _contains_lookaround(parsed) and pattern not in LOOKAROUND_EXCEPTIONS:
+        issues.append("禁止 lookaround（需显式例外）")
     # 逐个检查无界重复 token 的直接主体
     def walk(sub: Iterable[tuple[Any, Any]]) -> None:
+        if _has_wildcard_then_overlap_repeat(sub):
+            issues.append("禁止无界通配后接可重叠重复")
         for op, av in _iter_ops(sub):
             if op in _REPEAT_OPS and av[1] == _UNBOUNDED:
                 body = av[2]

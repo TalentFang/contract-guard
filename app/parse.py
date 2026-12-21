@@ -10,8 +10,9 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
-from .config import Settings, get_settings
+from .config import MAX_BLOCK_CHARS, MAX_TEXT_CHARS, Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,47 @@ class PageText:
     page_no: int  # 1-based
     text: str
     source: str = "text"  # text | ocr | vlm | mixed
+
+
+def truncate_pages(pages: Sequence[PageText], settings: Settings) -> list[PageText]:
+    """把解析结果按系统上限截断（单块 MAX_BLOCK_CHARS，总量 MAX_TEXT_CHARS）。
+
+    日志只记录截断计数与字符数，不记录正文。HTTP 的 text_payload 超限返回 400，
+    上传文件/OCR 提取内容则在进入 pipeline 前按同一上限截断。
+    """
+    block_limit = max(1, min(int(settings.max_block_chars), MAX_BLOCK_CHARS))
+    text_limit = max(1, min(int(settings.max_text_chars), MAX_TEXT_CHARS))
+    out: list[PageText] = []
+    truncated_blocks = 0
+    truncated_total = 0
+    original_chars = 0
+    kept_chars = 0
+    remaining = text_limit
+    for item in pages:
+        original = item.text or ""
+        original_chars += len(original)
+        text = original
+        if len(text) > block_limit:
+            text = text[:block_limit]
+            truncated_blocks += 1
+        if len(text) > remaining:
+            text = text[:remaining]
+            truncated_total += 1
+        remaining -= len(text)
+        kept_chars += len(text)
+        out.append(PageText(page_no=item.page_no, text=text, source=item.source))
+    if truncated_blocks or truncated_total:
+        logger.warning(
+            "text truncated to system limits: truncated_blocks=%s truncated_total=%s "
+            "original_chars=%s kept_chars=%s max_block_chars=%s max_text_chars=%s",
+            truncated_blocks,
+            truncated_total,
+            original_chars,
+            kept_chars,
+            block_limit,
+            text_limit,
+        )
+    return out
 
 
 def _visible_len(text: str) -> int:
@@ -262,10 +304,12 @@ def extract_pages(
     if not ext:
         ext = path.suffix.lower()
     if ext in PDF_EXTS:
-        return _parse_pdf(path, settings)
-    if ext in IMAGE_EXTS:
-        return _parse_image(path, settings)
-    raise ParseError("仅支持 PDF、JPG、PNG、WEBP 格式的文件")
+        pages = _parse_pdf(path, settings)
+    elif ext in IMAGE_EXTS:
+        pages = _parse_image(path, settings)
+    else:
+        raise ParseError("仅支持 PDF、JPG、PNG、WEBP 格式的文件")
+    return truncate_pages(pages, settings)
 
 
 def extract_pages_from_bytes(

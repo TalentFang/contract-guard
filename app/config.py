@@ -7,7 +7,12 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# M2 固定全系统文本上限（v1.1 §3.4）：配置只能收紧，不能放宽超过这两个值。
+MAX_TEXT_CHARS = 200000
+MAX_BLOCK_CHARS = 50000
 
 
 class Settings(BaseSettings):
@@ -35,8 +40,8 @@ class Settings(BaseSettings):
     # 单张图片解析像素上限（防解压炸弹；覆盖尺寸在打开时校验）
     max_image_pixels: int = 50_000_000
     # text_payload 单块与单任务总字符数上限（防超大 JSON 占用内存/模型上下文）
-    max_block_chars: int = 50000
-    max_text_chars: int = 200000
+    max_block_chars: int = MAX_BLOCK_CHARS
+    max_text_chars: int = MAX_TEXT_CHARS
 
     # 文本大模型（OpenAI 兼容；无 key 时自动降级为规则-only 模式）
     llm_base_url: str = "https://api.deepseek.com/v1"
@@ -97,6 +102,26 @@ class Settings(BaseSettings):
     # 受信反向代理（逗号分隔 IP/CIDR/主机名）：只有来自这些地址的请求才解析 X-Forwarded-For
     # 默认仅本机；Docker Compose 默认覆盖为 Docker 私网网段
     trusted_proxies: str = "127.0.0.1,::1"
+
+    @field_validator("max_text_chars")
+    @classmethod
+    def _validate_max_text_chars(cls, value: int) -> int:
+        if value < 1 or value > MAX_TEXT_CHARS:
+            raise ValueError(f"max_text_chars 必须在 1..{MAX_TEXT_CHARS} 之间")
+        return value
+
+    @field_validator("max_block_chars")
+    @classmethod
+    def _validate_max_block_chars(cls, value: int) -> int:
+        if value < 1 or value > MAX_BLOCK_CHARS:
+            raise ValueError(f"max_block_chars 必须在 1..{MAX_BLOCK_CHARS} 之间")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_block_not_over_text(self) -> "Settings":
+        if self.max_block_chars > self.max_text_chars:
+            raise ValueError("max_block_chars 不能大于 max_text_chars")
+        return self
 
     def ensure_dirs(self) -> None:
         self.upload_dir.mkdir(parents=True, exist_ok=True)
