@@ -285,12 +285,53 @@ def test_allowed_rules_affect_operational_diagnostic_not_strict_gate(tmp_path):
     assert ov["precision"] == 0.5
     assert strict_fail["checks"]["precision_ok"] is False
     assert strict_fail["checks"]["operational_precision_ok"] is True
+    assert strict_fail["checks"]["must_not_match_zero"] is True
     assert strict_fail["checks"]["passed"] is False
 
     relaxed = evaluate(path, min_precision=0.4, min_negative_per_rule=0,
                        require_all_rules_covered=False, min_rules=0)
     assert relaxed["checks"]["precision_ok"] is True
     assert relaxed["checks"]["passed"] is True
+
+
+def test_must_not_match_gate_fails_passed_and_cli_exit_code(tmp_path):
+    """forbidden_rules（must_not_match）命中时 checks 与 CLI 退出码必须失败。"""
+    dev_lines = DEV_CASES.read_text(encoding="utf-8").splitlines()
+    extra = {
+        "case_id": "must-not-match-1",
+        "scenario": "general",
+        "text": "自动续费默认勾选，未经用户主动选择开通。",
+        "expected_rules": [],
+        "forbidden_rules": ["G02"],
+        "negative_for": ["G02"],
+        "type": "hard_negative",
+        "severity_expect": "any",
+    }
+    cases_path = tmp_path / "dev-with-must-not.jsonl"
+    cases_path.write_text(
+        "\n".join(dev_lines + [json.dumps(extra, ensure_ascii=False)]) + "\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "eval-must-not.json"
+    proc = subprocess.run(
+        [sys.executable, "-m", "tools.eval_rules", "--cases", str(cases_path), "--json-out", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["must_not_match"] == 1
+    assert data["must_not_match_failures"] == [
+        {"case_id": "must-not-match-1", "must_not_match": ["G02"], "hits": ["G02"]}
+    ]
+    assert data["checks"]["must_not_match_zero"] is False
+    assert data["checks"]["passed"] is False
+    # 仅 must_not_match_zero 导致失败，其他阈值保持通过（含 strict precision 与 negFP）
+    assert data["checks"]["precision_ok"] is True
+    assert data["checks"]["negative_fp_ok"] is True
+    assert data["checks"]["recall_ok"] is True
 
 
 def test_allowed_rules_schema_validation(tmp_path):

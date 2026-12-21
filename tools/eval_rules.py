@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""规则评测脚本：按 M2 方案 §3.4 对 dev / QA holdout 评测集计算指标。
+r"""规则评测脚本：按 M2 方案 §3.4 对 dev / QA holdout 评测集计算指标。
 
 用法:
     /home/fangkun/work-m1/venv/bin/python tools/eval_rules.py
@@ -21,6 +21,8 @@
   - operational precision = ΣTP / (ΣTP + Σ|P \ (E ∪ A)|)，其中 A 为 allowed_rules
     （仅用于语义并行歧义标注），仅并列报告作诊断，不替代 strict 门禁。
   - allowed_extra_hits 记录 P ∩ (A \ E) 的额外命中，仅作诊断。
+  - must_not_match = Σ|P ∩ forbidden_rules|（forbidden_hits 总数），必须为 0；
+    must_not_match_failures 列出命中 case 与规则，checks.must_not_match_zero 参与硬门禁。
   - 无正例覆盖的规则在 --require-all-rules-covered（默认开）下判失败。
   - 每条规则至少 1 条 dev 负例（--min-negative-per-rule 默认 1）：负例 case
     通过 ``negative_for`` 显式声明其针对的规则 id；未提供时兼容从 case_id 规则前缀推断。
@@ -293,6 +295,7 @@ def evaluate(
     neg_total = neg_fp = 0
     forbidden_hits_total = 0
     failures: list[dict[str, Any]] = []
+    must_not_match_failures: list[dict[str, Any]] = []
     positive_cases = 0
     paraphrase_cases = 0
     negative_unattributed: list[str] = []
@@ -314,6 +317,14 @@ def evaluate(
         fn = expected - predicted
         forbidden_hits = predicted & forbidden
         forbidden_hits_total += len(forbidden_hits)
+        if forbidden_hits:
+            must_not_match_failures.append(
+                {
+                    "case_id": case_id,
+                    "must_not_match": sorted(forbidden),
+                    "hits": sorted(forbidden_hits),
+                }
+            )
 
         if expected:
             positive_cases += 1
@@ -397,6 +408,7 @@ def evaluate(
         "negative_fp_ok": negative_fp_rate <= max_negative_fp,
         "precision_ok": precision_strict >= min_precision,
         "negative_coverage_ok": not under_negative_rules,
+        "must_not_match_zero": forbidden_hits_total == 0,
     }
     checks["operational_precision_ok"] = precision_operational >= min_precision
     checks["passed"] = all(
@@ -449,6 +461,8 @@ def evaluate(
         },
         "uncovered_rules": uncovered_rules,
         "negative_coverage_gaps": under_negative_rules,
+        "must_not_match": forbidden_hits_total,
+        "must_not_match_failures": must_not_match_failures,
         "checks": checks,
         "rules": [per_rule[r.id] for r in rules],
         "failures": failures,
