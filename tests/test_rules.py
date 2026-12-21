@@ -85,8 +85,8 @@ def test_insurance_fixture_hits_expected_rules():
     assert detect_scenario(clauses) == "保险"
     hits = match_rules(clauses, scenario="保险", rules=load_rules())
     hit_ids = {h.rule.id for h in hits}
-    # 免责、既往症、社保内用药/免赔额、自动续费、个人信息（人脸/通讯录）、最终解释权
-    assert {"B01", "B02", "B03", "B04", "G01", "G02", "G04"} <= hit_ids
+    # 免责、既往症、社保内用药/免赔额、自动续费、个人信息（人脸/通讯录）；G01 让位 B01
+    assert {"B01", "B02", "B03", "B04", "G02", "G04"} <= hit_ids
 
 
 @pytest.mark.parametrize(
@@ -111,6 +111,41 @@ def test_negation_context_not_reported(scenario, text):
     rules = load_rules()
     hits = match_rules(_clauses(text), scenario=scenario, rules=rules)
     assert hits == [], f"否定语境不应命中: {[(h.rule.id, h.finding.quote) for h in hits]}"
+
+
+def test_scoped_negation_keeps_violation_in_other_comma_clause():
+    assert "T03" in _hit_ids("7日内可退费，超过7日不退。", "培训贷")
+    assert "G02" in _hit_ids("默认勾选自动续费，取消后不再扣款。", "租房")
+    assert "G02" in _hit_ids("默认勾选自动续费，取消后不再扣款。", "通用")
+    # 非 scoped 规则保留整句否定，避免拆句误报
+    hits = _hit_ids("被保险人在投保前已患既往症，保险公司不承担保险责任。", "保险")
+    assert "B01" not in hits
+
+
+def test_z13_rate_thresholds_and_rent_multiple():
+    assert "Z13" in _hit_ids("逾期付款违约金按日租金0.06%计算。", "租房")
+    assert "Z13" not in _hit_ids("逾期付款违约金按日租金0.05%计算。", "租房")
+    assert "Z13" in _hit_ids("逾期付款违约金按日租金千分之五计算。", "租房")
+    assert "Z13" in _hit_ids("租金逾期违约金为月租金三倍。", "租房")
+    assert "Z13" not in _hit_ids("逾期付款违约金按一年期LPR的4倍计算。", "租房")
+    assert "Z13" not in _hit_ids("逾期每日加收10元，累计不超过500元，月租金5000元。", "租房")
+    assert "Z13" in _hit_ids("逾期每日加收100元，月租金1000元。", "租房")
+    assert "Z13" in _hit_ids("逾期按日租金0.03%计收，次月起按日租金0.08%计收。", "租房")
+
+
+def test_generic_rule_defers_to_specialized_overlapping_hit():
+    from app.rules.engine import DEFER_TO, RuleHit, _dedupe_overlapping_hits
+
+    rules = {r.id: r for r in load_rules()}
+    generic = RuleHit(rules["G01"], 0, 1, 0, 10, "x")
+    specific = RuleHit(rules["B01"], 0, 1, 2, 8, "x")
+    other_clause = RuleHit(rules["B01"], 1, 1, 2, 8, "x")
+    assert "B01" in DEFER_TO["G01"]
+    assert [h.rule.id for h in _dedupe_overlapping_hits([generic, specific])] == ["B01"]
+    # 不重叠或不同 clause 时两份命中均保留
+    non_overlap = RuleHit(rules["B01"], 0, 1, 20, 30, "x")
+    assert [h.rule.id for h in _dedupe_overlapping_hits([generic, non_overlap])] == ["G01", "B01"]
+    assert [h.rule.id for h in _dedupe_overlapping_hits([generic, other_clause])] == ["G01", "B01"]
 
 
 def test_auto_renew_and_unilateral_rent_increase_rules():

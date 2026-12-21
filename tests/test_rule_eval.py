@@ -106,6 +106,9 @@ def test_development_eval_meets_thresholds():
     assert overall["high_risk_recall"] >= 0.95, result["failures"]
     assert overall["negative_fp_rate"] <= 0.10, result["failures"]
     assert overall["precision"] >= 0.85, result["failures"]
+    assert overall["precision_strict"] == overall["precision"]
+    assert overall["precision_operational"] >= 0.85
+    assert result["checks"]["operational_precision_ok"] is True
     assert overall["negative_unattributed_cases"] == []
     # 每条规则至少 1 条正例、至少 1 条 dev 负例
     for st in result["rules"]:
@@ -251,3 +254,62 @@ def test_holdout_gate_requires_private_holdout_and_passes():
         "failures": result["failures"][:20],
         "provenance": result["provenance"],
     }
+
+
+def test_allowed_rules_affect_operational_diagnostic_not_strict_gate(tmp_path):
+    base = {
+        "case_id": "allowed-1",
+        "scenario": "rental",
+        "text": "承租人逾期交租的，押金作为违约金不予退还。",
+        "expected_rules": ["Z02"],
+        "allowed_rules": ["Z01", "Z02"],
+        "forbidden_rules": [],
+        "type": "positive",
+        "severity_expect": "any",
+    }
+    path = _write_cases(tmp_path / "allowed.jsonl", [base])
+    kwargs = dict(
+        min_precision=0.9,
+        min_negative_per_rule=0,
+        require_all_rules_covered=False,
+        min_rules=0,
+    )
+    strict_fail = evaluate(path, **kwargs)
+    ov = strict_fail["overall"]
+    assert ov["strict_fp_total"] == 1
+    assert ov["operational_fp_total"] == 0
+    assert ov["allowed_extra_hits_total"] == 1
+    assert ov["allowed_extra_hits"] == [{"case_id": "allowed-1", "rules": ["Z01"]}]
+    assert ov["precision_strict"] == 0.5
+    assert ov["precision_operational"] == 1.0
+    assert ov["precision"] == 0.5
+    assert strict_fail["checks"]["precision_ok"] is False
+    assert strict_fail["checks"]["operational_precision_ok"] is True
+    assert strict_fail["checks"]["passed"] is False
+
+    relaxed = evaluate(path, min_precision=0.4, min_negative_per_rule=0,
+                       require_all_rules_covered=False, min_rules=0)
+    assert relaxed["checks"]["precision_ok"] is True
+    assert relaxed["checks"]["passed"] is True
+
+
+def test_allowed_rules_schema_validation(tmp_path):
+    base = {
+        "case_id": "allowed-bad",
+        "scenario": "rental",
+        "text": "押金不予退还。",
+        "expected_rules": ["Z01"],
+        "forbidden_rules": [],
+        "type": "positive",
+        "severity_expect": "any",
+    }
+    rows = [
+        ({**base, "allowed_rules": ["Z02"]}, "必须包含 expected_rules"),
+        ({**base, "allowed_rules": ["Z01", "Z01"]}, "allowed_rules 含重复"),
+        ({**base, "allowed_rules": "Z01"}, "allowed_rules 必须是字符串数组"),
+        ({**base, "allowed_rules": ["Z01", "Z02"], "forbidden_rules": ["Z02"]}, "不得相交"),
+    ]
+    for idx, (row, pattern) in enumerate(rows):
+        path = _write_cases(tmp_path / f"bad-allowed-{idx}.jsonl", [row])
+        with pytest.raises(EvalDataError, match=pattern):
+            evaluate(path)

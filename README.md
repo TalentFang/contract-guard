@@ -52,7 +52,7 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 175 个用例（M1 P0 整改新增 `tests/test_p0_remediation.py`；M2 规则新增 `tests/test_rule_eval.py`、`tests/test_rules_safety.py`、`tests/test_input_limits.py`）。实测：`pytest -q` 在未设置 `RULE_HOLDOUT_FILE` 时为 174 passed, 1 failed（QA 私有 holdout 缺失按验收门禁判未通过，不 skip；设置 `RULE_HOLDOUT_FILE` 后运行 holdout 门禁），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏。
+当前共 180 个用例（M1 P0 整改新增 `tests/test_p0_remediation.py`；M2 规则新增 `tests/test_rule_eval.py`、`tests/test_rules_safety.py`、`tests/test_input_limits.py`）。实测：`pytest -q` 在未设置 `RULE_HOLDOUT_FILE` 时为 179 passed, 1 failed（QA 私有 holdout 缺失按验收门禁判未通过，不 skip；设置 `RULE_HOLDOUT_FILE` 后运行 holdout 门禁），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏。
 
 ## Docker Compose 部署（caddy + web + api + worker + postgres）
 
@@ -152,11 +152,14 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 - 场景识别按 `rules/engine.py` 的 `SCENARIO_KEYWORDS` 打分，0 分归「通用」；匹配时会过滤 `scenario` 相同或「通用」的规则。
 - 新增规则后**重启 API/worker**（规则加载有进程内缓存；JSON 写错或正则非法会在启动/首次加载时报错并指出规则 id）。
 - 否定语境（如「押金无息全额退还」「乙方不得转租」「试用期不超过六个月」）必须写进 `negations`，避免误报。
+- 违规与合法例外同句不同逗号分句时（如「7日内可退费，超过7日不退」「默认勾选自动续费，取消后不再扣款」），引擎对 `SCOPED_NEGATION_RULES`（T03/G02/Z11/F01/G01/G05）仅按命中同逗号分句或实际重叠的否定生效；其余规则保留整句否定，避免跨分句吞掉违规。
+- 通用规则与专属规则同 clause 且命中 span 重叠时按 `DEFER_TO` 让位（G01 让位 B01/F01/F09/G07/L11；G02 让位 B04/F03/Z09；G05 让位 T06/Z08），不重复报通用条目。
+- `Z13` 采用费率归一化后置判定：日费率 >0.05%、月 >1.5%、年 >18% 或「日租金/月租金 N 倍」才命中；LPR/同业拆借表述、等于阈值、封顶金额及押金抵扣/转作违约金等合法例外不命中。
 - 当前 69 条（v1.3 冻结，规则库 `version=v2`）：租房 17（Z01–Z17）、劳动 15（L01–L15）、保险 9（B01–B07/B09/B10）、培训贷 9（T01–T09）、健身/预付 10（F01–F10）、通用 9（G01–G09）；其中 high 39、medium 26、low 4。
 - 规则正则静态安全：加载规则时拒绝回溯引用（`\1` / `(?P=name)`）、嵌套无界量词（如 `(a+)+`、`(a+){2,}`）、无界量词包裹可空或首字符重叠交替（如 `(?:a|aa)+`、`(?:foo|foobar)+`）；实现见 `app/rules/safety.py`，违规时启动/首次加载即报规则 id。
-- 规则安全基准：`python tools/rules_perf.py`（兼容入口 `tools/rule_safety_bench.py`；`tests/test_rules_safety.py` 以独立子进程硬超时兜底）生成 5 类固定上限样本（`MAX_TEXT_CHARS`=200000、单块 `MAX_BLOCK_CHARS`=50000；`a^n`、长空白、重复标点、嵌套否定、关键词堆叠），逐条运行 69 条规则共 345 次；单规则 50ms 仅软告警，单规则单样本硬上限 2.0s、单样本全量硬上限 10.0s（单个 worst-case 输入 10.0s），超限或超时直接失败并输出逐规则进度/最慢规则（`slowest_rule` / `slowest_single_run` / top5）。静态安全门禁 `python tools/rules_lint.py --json-out ...` 检查重复 ID、回溯引用、lookaround 需显式例外、无界通配后接可重叠重复等，覆盖 69 规则 589 项 pattern/negation 检查。
-- 规则评测：`python tools/eval_rules.py`（默认读取 `tests/eval/dev_cases.jsonl`，可用 `--cases <path> --label holdout --json-out <file>` 运行 QA 独立 holdout）；字段 `expected_rules` 为完整应命中集合，`forbidden_rules` 为其中禁止命中子集，`severity_expect` 为等级断言（`any` 或须与 expected 规则 severity 一致），负例可用 `negative_for` 显式归属规则；重复/未知规则 id、expected 与 forbidden 相交、非法 severity_expect 均报错。
-- 评测阈值全部为硬门禁：总体正例召回 ≥0.90、高风险召回 ≥0.95、否定/负例误报率 ≤0.10、整体 precision ≥0.85、每条规则至少 1 条正例、每条规则至少 1 条 dev 负例、规则数 ≥60；报告记录 label、cases/rules 文件 SHA-256、代码 HEAD SHA 与逐规则指标。QA holdout 缺失判未通过，不 skip。
+- 规则安全基准：`python tools/rules_perf.py`（兼容入口 `tools/rule_safety_bench.py`；`tests/test_rules_safety.py` 以独立子进程硬超时兜底）生成 5 类固定上限样本（`MAX_TEXT_CHARS`=200000、单块 `MAX_BLOCK_CHARS`=50000；`a^n`、长空白、重复标点、嵌套否定、关键词堆叠），逐条运行 69 条规则共 345 次；单规则 50ms 仅软告警，单规则单样本硬上限 2.0s、单样本全量硬上限 10.0s（单个 worst-case 输入 10.0s），超限或超时直接失败并输出逐规则进度/最慢规则（`slowest_rule` / `slowest_single_run` / top5）。静态安全门禁 `python tools/rules_lint.py --json-out ...` 检查重复 ID、回溯引用、lookaround 需显式例外、无界通配后接可重叠重复等，覆盖 69 规则 662 patterns + 398 negations 共 1060 项检查。
+- 规则评测：`python tools/eval_rules.py`（默认读取 `tests/eval/dev_cases.jsonl`，可用 `--cases <path> --label holdout --json-out <file>` 运行 QA 独立 holdout）；字段 `expected_rules` 为完整应命中集合，`forbidden_rules` 为其中禁止命中子集，`allowed_rules` 为可选语义并行标注（须包含 expected 且与 forbidden 不相交），`severity_expect` 为等级断言（`any` 或须与 expected 规则 severity 一致），负例可用 `negative_for` 显式归属规则；重复/未知规则 id、expected 与 forbidden 相交、allowed_rules 非法、非法 severity_expect 均报错。
+- 评测阈值全部为硬门禁：总体正例召回 ≥0.90、高风险召回 ≥0.95、否定/负例误报率 ≤0.10、**strict precision ≥0.85**（`strict FP = |P \ E|`，正例额外命中与负例命中全部计入；allowed_rules 不豁免）、每条规则至少 1 条正例、每条规则至少 1 条 dev 负例、规则数 ≥60。`operational precision = ΣTP / (ΣTP + Σ|P \ (E ∪ A)|)` 与 `allowed_extra_hits = P ∩ (A \ E)` 仅并列报告作诊断；报告记录 label、cases/rules 文件 SHA-256、代码 HEAD SHA 与逐规则指标。QA holdout 缺失判未通过，不 skip。
 
 ## 引用校验与防幻觉
 

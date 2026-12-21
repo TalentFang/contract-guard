@@ -16,7 +16,11 @@
     (|P \\ E| > 0 或 forbidden_hits > 0) 的 case 数 / 该类 case 总数。
   - 每条规则 recall = 该规则在 E 出现的 case 中被 P 命中的比例；
     precision = 该规则 TP case 数 / 被 P 预测的 case 数；support 同 E 出现次数。
-  - 整体 precision = ΣTP / Σ|P|（micro），低于 --min-precision（默认 0.85）判失败。
+  - strict precision = ΣTP / (ΣTP + Σ|P \ E|)（micro），是硬门禁（默认 ≥0.85）：
+    正例额外命中与负例命中全部计 strict FP。
+  - operational precision = ΣTP / (ΣTP + Σ|P \ (E ∪ A)|)，其中 A 为 allowed_rules
+    （仅用于语义并行歧义标注），仅并列报告作诊断，不替代 strict 门禁。
+  - allowed_extra_hits 记录 P ∩ (A \ E) 的额外命中，仅作诊断。
   - 无正例覆盖的规则在 --require-all-rules-covered（默认开）下判失败。
   - 每条规则至少 1 条 dev 负例（--min-negative-per-rule 默认 1）：负例 case
     通过 ``negative_for`` 显式声明其针对的规则 id；未提供时兼容从 case_id 规则前缀推断。
@@ -26,6 +30,9 @@
   - ``expected_rules`` 是**完整集合**：case 中所有应命中的规则 id，缺一即 FN，
     预测到集合外任意规则即 FP；``forbidden_rules`` 是其中必须不命中的子集，
     命中时额外计入 forbidden_hits（同时仍是 FP）。两者不能重复或相交，引用规则必须存在。
+  - ``allowed_rules``：可选字符串数组；缺省不改变旧行为（A=E）。显式给出时
+    必须满足 expected_rules ⊆ allowed_rules 且与 forbidden_rules 不相交；
+    仅影响 operational 诊断，strict precision 仍将所有额外命中计 FP。
   - ``severity_expect``：``any`` 表示不做等级断言；否则必须为 high/medium/low，
     且所有 expected_rules 的 severity 都等于该值；无 expected_rules 的负例必须为 any。
   - ``negative_for``：可选字符串数组（仅负例 type 使用，可为空）；表示该负例用于
@@ -129,6 +136,24 @@ def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
             raise EvalDataError(f"{path}:{line_no} negative_for 含重复规则 id")
         if negative_for and case_type not in NEGATIVE_TYPES:
             raise EvalDataError(f"{path}:{line_no} 仅负例(type) 可使用 negative_for")
+        allowed_rules_raw = item.get("allowed_rules", [])
+        if allowed_rules_raw is None:
+            allowed_rules_raw = []
+        if not isinstance(allowed_rules_raw, list) or not all(isinstance(x, str) for x in allowed_rules_raw):
+            raise EvalDataError(f"{path}:{line_no} allowed_rules 必须是字符串数组")
+        if len(allowed_rules_raw) != len(set(allowed_rules_raw)):
+            raise EvalDataError(f"{path}:{line_no} allowed_rules 含重复规则 id")
+        if "allowed_rules" in item:
+            if not set(expected) <= set(allowed_rules_raw):
+                raise EvalDataError(
+                    f"{path}:{line_no} allowed_rules 必须包含 expected_rules: "
+                    f"{sorted(set(expected) - set(allowed_rules_raw))}"
+                )
+            overlap = set(allowed_rules_raw) & set(forbidden)
+            if overlap:
+                raise EvalDataError(
+                    f"{path}:{line_no} allowed_rules 与 forbidden_rules 不得相交: {sorted(overlap)}"
+                )
         severity_expect = str(item.get("severity_expect", "any"))
         if severity_expect not in ALLOWED_SEVERITY_EXPECT:
             raise EvalDataError(
@@ -147,6 +172,7 @@ def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
                 "text": item["text"],
                 "expected_rules": list(expected),
                 "forbidden_rules": list(forbidden),
+                "allowed_rules": list(allowed_rules_raw),
                 "type": case_type,
                 "severity_expect": severity_expect,
                 "negative_for": list(negative_for),
@@ -222,6 +248,7 @@ def evaluate(
         referenced = (
             set(case["expected_rules"])
             | set(case["forbidden_rules"])
+            | set(case["allowed_rules"])
             | set(case["negative_for"])
         )
         unknown = referenced - set(rules_by_id)
@@ -259,6 +286,8 @@ def evaluate(
     }
 
     total_tp = total_expected = 0
+    total_strict_fp = total_operational_fp = 0
+    allowed_extra_hits: list[dict[str, Any]] = []
     para_tp = para_expected = 0
     high_tp = high_expected = 0
     neg_total = neg_fp = 0
@@ -275,6 +304,13 @@ def evaluate(
         forbidden = set(case["forbidden_rules"])
         tp = expected & predicted
         fp = predicted - expected
+        allowed_set = set(case.get("allowed_rules", [])) | expected
+        operational_fp = predicted - allowed_set
+        allowed_extra = predicted & (allowed_set - expected)
+        if allowed_extra:
+            allowed_extra_hits.append({"case_id": case_id, "rules": sorted(allowed_extra)})
+        total_strict_fp += len(fp)
+        total_operational_fp += len(operational_fp)
         fn = expected - predicted
         forbidden_hits = predicted & forbidden
         forbidden_hits_total += len(forbidden_hits)
@@ -342,23 +378,30 @@ def evaluate(
         for rid, st in per_rule.items()
         if st["negative_support"] < min_negative_per_rule
     )
-    predicted_total = sum(st["predicted"] for st in per_rule.values())
-    precision = (
-        sum(st["tp"] for st in per_rule.values()) / predicted_total
-        if predicted_total
+    precision_strict = (
+        total_tp / (total_tp + total_strict_fp)
+        if (total_tp + total_strict_fp)
         else 0.0
     )
-
+    precision_operational = (
+        total_tp / (total_tp + total_operational_fp)
+        if (total_tp + total_operational_fp)
+        else 0.0
+    )
+    precision = precision_strict
     checks = {
         "rule_count_ok": len(rules) >= min_rules,
         "all_rules_covered": (not require_all_rules_covered) or not uncovered_rules,
         "recall_ok": overall_recall >= min_recall,
         "high_risk_recall_ok": high_recall >= min_high_risk_recall,
         "negative_fp_ok": negative_fp_rate <= max_negative_fp,
-        "precision_ok": precision >= min_precision,
+        "precision_ok": precision_strict >= min_precision,
         "negative_coverage_ok": not under_negative_rules,
     }
-    checks["passed"] = all(checks.values())
+    checks["operational_precision_ok"] = precision_operational >= min_precision
+    checks["passed"] = all(
+        value for key, value in checks.items() if key != "operational_precision_ok"
+    )
 
     return {
         "label": label,
@@ -387,7 +430,13 @@ def evaluate(
             "negative_fp_rate": round(negative_fp_rate, 4),
             "negative_unattributed_cases": negative_unattributed,
             "forbidden_hits": forbidden_hits_total,
-            "precision": round(precision, 4),
+            "strict_fp_total": total_strict_fp,
+            "operational_fp_total": total_operational_fp,
+            "allowed_extra_hits_total": sum(len(x["rules"]) for x in allowed_extra_hits),
+            "precision": round(precision_strict, 4),
+            "precision_strict": round(precision_strict, 4),
+            "precision_operational": round(precision_operational, 4),
+            "allowed_extra_hits": allowed_extra_hits,
         },
         "thresholds": {
             "min_rules": min_rules,
@@ -426,7 +475,11 @@ def _print_report(result: dict[str, Any], *, verbose: bool = False) -> None:
         f"  negative_fp_rate={ov['negative_fp_rate']:.4f} "
         f"({ov['negative_fp_cases']}/{result['negative_case_count']}) forbidden_hits={ov['forbidden_hits']}"
     )
-    print(f"  precision={ov['precision']:.4f}")
+    print(
+        f"  precision_strict={ov.get('precision_strict', ov['precision']):.4f} "
+        f"precision_operational={ov.get('precision_operational', ov['precision']):.4f} "
+        f"allowed_extra_hits={ov.get('allowed_extra_hits_total', 0)}"
+    )
     if result["uncovered_rules"]:
         print(f"  uncovered_rules: {','.join(result['uncovered_rules'])}")
     if result["negative_coverage_gaps"]:
