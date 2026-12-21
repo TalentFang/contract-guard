@@ -52,13 +52,15 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 90 个用例，覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额。
+当前共 125 个用例（`pytest -q` 实测 125 passed；M1 P0 整改新增 `tests/test_p0_remediation.py`），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏。
 
-## Docker Compose 部署（caddy + api + worker + postgres）
+## Docker Compose 部署（caddy + web + api + worker + postgres）
+
+M1 部署层使用独立 `web` 容器（`../contract-guard-web/web/Dockerfile`，运行时生成 `/assets/config.js` 并按白名单提供私有收款码）、Caddy 自动 HTTPS 及备份/恢复/回滚/冒烟脚本；完整变量、上线步骤与证书说明见 [`deploy/README.md`](deploy/README.md)。本地快速体验仍可：
 
 ```bash
 cp .env.example .env
-# 修改 ADMIN_TOKEN、POSTGRES_PASSWORD（ADMIN_TOKEN 留空时管理接口拒绝请求）
+# 至少设置强 POSTGRES_PASSWORD（必填）与 ADMIN_TOKEN（≥32 字符）
 docker compose up -d --build
 curl http://127.0.0.1:8000/api/v1/health
 ```
@@ -66,7 +68,8 @@ curl http://127.0.0.1:8000/api/v1/health
 - `postgres`：PostgreSQL 16（数据卷 `pgdata`）。
 - `api`：FastAPI（`WORKER_INLINE=false`，仅绑定 `127.0.0.1:${API_PORT:-8000}` 供本机健康检查/调试；外网访问必须经 Caddy 反代，避免直连伪造客户端 IP）。
 - `worker`：`python -m app.worker` 轮询任务表。
-- `caddy`：监听 `${HTTP_PORT:-80}`，`/api/*` 反代到 `api:8000`，并在反代层限制请求体 `70MB`（单任务上传总上限 60MB + multipart 开销）；如把 H5 构建产物放到 `./web-dist`，同时托管静态站（`try_files` 回退 `index.html`）。
+- `web`：Node 22 静态服务，按 `${API_BASE:-}`（同源）/`PAYMENT_QR_URL`/`PAYMENT_QR_FILE` 注入前端配置；私有收款码按单文件只读挂载，缺失时回退占位图 `/assets/payment-qr.svg`。
+- `caddy`：监听 `${HTTP_PORT:-80}/${HTTPS_PORT:-443}`，按 `${DOMAIN}`/`${ACME_EMAIL}` 签发证书，`/api/*` 反代到 `api:8000`（限制请求体 `70MB`），其余反代到 `web:5173`。
 - 上传文件在共享卷 `uploads`（`/data/uploads`），API 与 worker 均可访问。
 - `ALLOW_MOCK_PAYMENT` 默认 `false`；本地演示需在 `.env` 显式改为 `true` 才能使用 `/mock-pay` 与 `MOCK-PAY` 等演示码。
 - `DEV_AUTH_ENABLED` 默认 `false`；未配置 `WX_APPID/WX_SECRET` 时默认拒绝微信登录（503）。
@@ -80,7 +83,7 @@ curl http://127.0.0.1:8000/api/v1/health
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 健康检查 `{ok:true}` |
-| POST | `/auth/pair-code` | 生成一次性配对码：匿名首次返回 `{code, expires_at, token, user_id}`；已带 Bearer 时沿用同用户并返回新的有效 `token`（旧 token 继续有效），兼容 Web 端二次点击 |
+| POST | `/auth/pair-code` | 生成一次性配对码（32 位十六进制，128bit 熵）：匿名首次返回 `{code, expires_at, token, user_id}`；已带 Bearer 时沿用同用户并返回新的有效 `token`（旧 token 继续有效），兼容 Web 端二次点击 |
 | POST | `/auth/pair` | 扩展用配对码换 Bearer token，返回 `{token, user_id}`（与 web token 同用户，共享该用户任务权限） |
 | POST | `/auth/wx-login` | 小程序登录 `{code}`；未配置 `WX_APPID/WX_SECRET` 时仅 `DEV_AUTH_ENABLED=true` 才走 dev 回落，否则 503 |
 | POST | `/jobs` | 上传创建任务：`multipart/form-data`，支持 `file`（可多文件：PDF/JPG/PNG/WEBP，分块读取并实时校验单文件/累计大小）或 `text_payload`（JSON `{blocks:[{page_no,text}],filename}`，单块 ≤`MAX_BLOCK_CHARS`(50000) 且总量 ≤`MAX_TEXT_CHARS`(200000) 字符）；可选 `scenario`；受限流/配额与文件大小/数量上限 |
@@ -91,7 +94,7 @@ curl http://127.0.0.1:8000/api/v1/health
 | DELETE | `/jobs/{id}` | 一键删除任务：数据库记录 + 报告/权益/兑换码关联 + 上传文件 |
 | GET | `/jobs/{id}/export?format=md` | 导出 Markdown（遵守锁定规则，未解锁不泄露锁定原文） |
 | POST | `/events` | 轻量埋点（可选 UTM）；props 限 10 个键、值仅基础类型、单值字符串 ≤200 字符、序列化 ≤1024 字节 |
-| POST | `/admin/redeem-codes` | 管理端批量生成兑换码（`CG-` + 8 位十六进制），需要 `X-Admin-Token`；`ADMIN_TOKEN` 未配置返回 503，口令错误 401 |
+| POST | `/admin/redeem-codes` | 管理端批量生成兑换码（`CG-` + 32 位十六进制，128bit 熵），需要 `X-Admin-Token`；`ADMIN_TOKEN` 未配置返回 503，口令错误 401 |
 
 鉴权：`Authorization: Bearer <token>`（扩展配对、小程序登录、`/jobs` 请求均可携带）。token 只存摘要；统一归属校验 `_authorize_job`：有主的任务（`user_id` 非空）必须带有效 token 且为本人，匿名/无效 token 返回 403（无效 token 401）；仅匿名创建的任务（`user_id` 为空）可凭不可猜测的 `job_id` 访问。GET/导出/删除/兑换/模拟支付/追加均执行同样校验。
 
@@ -120,10 +123,12 @@ CORS：默认 `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173`；显�
 curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"count":10,"note":"首轮内测","expires_days":30}'
-# → {"codes":["CG-A1B2C3D4", ...]}；用户在小程序/H5 报告页输入兑换码即可解锁
+# → {"codes":["CG-<32位十六进制>", ...]}；用户在小程序/H5 报告页输入兑换码即可解锁
 ```
 
-兑换码单次有效（绑定首个使用的 job；同一 job 可幂等重复兑换），过期/被其他任务使用返回 400，不存在返回 404。
+兑换码单次有效（绑定首个使用的 job；同一 job 可幂等重复兑换且不计失败）；无效/已使用/过期/不存在统一返回 400「兑换码无效或已使用」，避免枚举。配对码无效统一返回 400「配对码无效或已使用」。
+
+限流（单进程内存桶，按客户端真实 IP 摘要；多实例部署需改用共享存储）：配对码生成与 `/auth/pair` 合并 20 次/小时；`/jobs/{id}/redeem` 30 次/小时且失败 10 次/小时；任务查询 600 次/分钟；导出与删除合并 60 次/小时；`/events` 120 次/分钟。阈值均可通过 `.env` 中 `RATE_LIMIT_*` 覆盖，超限统一返回 429「请求过于频繁，请稍后再试」。
 
 ## 规则库维护
 

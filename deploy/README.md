@@ -68,7 +68,7 @@ Web 服务内部固定：`HOST=0.0.0.0`、`PORT=5173`，不发布宿主端口，
   - `config.js` 输出该 `PAYMENT_QR_URL`；
   - 仅精确匹配该 URL 路径时读取并返回 `PAYMENT_QR_FILE` 单文件（`no-store`），不做目录映射。
 - 以下情况 `config.js` 输出占位图 `/assets/payment-qr.svg`：未配置 `PAYMENT_QR_FILE`、文件不存在/为空、`PAYMENT_QR_URL` 未设置。此时私有路径访问返回 404。
-- 仓库内 `web/assets/payment-qr.jpg` 即使存在也始终被静态服务拦截返回 404（不再公开个人收款码）。
+- 仓库已不再随代码分发 `web/assets/payment-qr.jpg`；即便人工放入该路径，静态服务也始终拦截返回 404（不再公开个人收款码）。
 - 占位图 `/assets/payment-qr.svg` 正常静态提供；`GET /healthz` 返回 `{"ok":true}` 供容器 healthcheck。
 
 ## 3. 本地 staging（具备 Docker 的机器）
@@ -90,7 +90,9 @@ cp .env.example .env
 # 因 Compose 以 create_host_path:false 只读挂载单文件，先准备宿主机私有文件（未启用可放空文件占位）
 mkdir -p private
 touch private/payment-qr.jpg && chmod 600 private/payment-qr.jpg
-# 启用真实收款码：cp /path/to/your-qr.jpg private/payment-qr.jpg && chmod 600 private/payment-qr.jpg
+# 启用真实收款码：cp /path/to/your-qr.jpg private/payment-qr.jpg
+# web 容器以 node(uid 1000) 运行：属主须为 1000:1000，且对容器可读
+chown 1000:1000 private/payment-qr.jpg && chmod 600 private/payment-qr.jpg
 # 注意：private/ 不应提交到 git；不要传 PAYMENT_QR_HOST_PATH=""。
 
 docker compose --env-file .env up -d --build
@@ -110,23 +112,25 @@ curl -ks https://localhost/assets/config.js
 ADMIN_TOKEN=... deploy/smoke.sh --base-url https://localhost --admin-token "$ADMIN_TOKEN"
 ```
 
-> 无 Docker 时只能做静态与本地进程验证：`bash -n deploy/*.sh`、PyYAML 解析 compose、`node web/tests/server-runtime.test.mjs`，
+> 无 Docker 时只能做静态与本地进程验证：`bash -n deploy/*.sh`、`deploy/preflight.sh` 样例校验、PyYAML 解析 compose、`node web/tests/server-runtime.test.mjs`，
 > 以及直接运行 `uvicorn` + `node web/server.mjs` 的本地冒烟（见第 7 节）。
 
 ## 4. 生产部署（具备 Docker 的服务器）
 
 1. 准备目录：如 `/opt/contract-guard` 与 `/opt/contract-guard-web` 同级（或设置 `WEB_REPO_DIR`）。
-2. 创建 `/etc/contract-guard/prod.env`（权限 `600 root:root`），以仓库根 `.env.production.example` 为清单填写：
-   - `APP_ENV=production`（触发 api+worker 启动自检）
-   - `POSTGRES_PASSWORD`、`ADMIN_TOKEN` 使用随机长串
-   - 真实 `DOMAIN`、`ACME_EMAIL`（如 `ops@example.com`；请确保 80/443 可从公网访问以完成 ACME）
+2. 创建 `/etc/contract-guard/prod.env`（权限 `600 root:root`），以仓库根 `.env.example` 的「生产环境参考段」为清单填写：
+   - `APP_ENV=production`（**必填**，触发 api+worker 启动自检）
+   - `POSTGRES_PASSWORD`、`ADMIN_TOKEN` **必填**，使用随机长串（`ADMIN_TOKEN` ≥32 字符）
+   - `DOMAIN`、`ACME_EMAIL` **必填**（生产不允许缺省 `internal` 自签：填真实域名与非 internal 邮箱，如 `ops@example.com`；请确保 80/443 可从公网访问以完成 ACME）
+   - `CORS_ORIGINS` **必填**：`https://<DOMAIN>`（多个来源逗号分隔；不得含 `*` 或 localhost）
    - `API_BASE=https://<DOMAIN>`（生产非 localhost 域可留空依赖同源；建议显式设置避免多域/预览域歧义）
-   - `OCR_ENABLED`、LLM/VLM Key、`CORS_ORIGINS`、`TRUSTED_PROXIES` 等按需配置
+   - `OCR_ENABLED`、LLM/VLM Key 按需配置；仅当经由 CDN/反代时设置 `TRUSTED_PROXIES`
    - `PAYMENT_QR_URL=/assets/payment-qr.jpg`、`PAYMENT_QR_FILE=/data/private/payment-qr.jpg`，并把真实收款码放到
-     `/opt/contract-guard/private/payment-qr.jpg`（`chmod 600`，属主为运行 Compose 的用户；`PAYMENT_QR_HOST_PATH` 可覆盖）
-3. 首次部署：
+     `/opt/contract-guard/private/payment-qr.jpg`（`chown 1000:1000` 且 `chmod 600`，与 web 容器 `USER node` uid 1000 一致；`PAYMENT_QR_HOST_PATH` 可覆盖）
+3. 上线前预检（缺失生产必填项或弱配置直接失败），再首次部署：
 
 ```bash
+deploy/preflight.sh /etc/contract-guard/prod.env
 docker compose --env-file /etc/contract-guard/prod.env up -d --build
 docker compose --env-file /etc/contract-guard/prod.env ps
 deploy/smoke.sh --base-url https://<DOMAIN> --admin-token "$(grep '^ADMIN_TOKEN=' /etc/contract-guard/prod.env | cut -d= -f2-)"
@@ -233,7 +237,7 @@ deploy/smoke.sh --base-url https://staging.example.com --admin-token "$ADMIN_TOK
 
 - `bash -n deploy/*.sh`：全部通过；
 - `docker-compose.yml`：使用系统 python3 的 PyYAML `yaml.safe_load` 解析通过（仅语法/结构校验，未执行 `docker compose config`）；
-- `node web/tests/server-runtime.test.mjs`：7 组运行时测试全部通过（动态 config.js/转义/no-store、私有收款码单文件与回退、深链、healthz、静态安全）；
+- `node web/tests/server-runtime.test.mjs`：10 组运行时测试全部通过（动态 config.js/转义/no-store、私有收款码单文件与回退、深链、healthz、静态安全）；
 - 本地进程冒烟：用 `/home/fangkun/.local/bin/python3.11` 临时 venv 启动 FastAPI（SQLite + inline worker + 无 LLM key），
   配合 `node web/server.mjs` 验证健康/深链/上传/报告锁定/兑换/删除（详细结果见 `M1-DEPLOY-REPORT.md`）；
 - **未验证（需 Docker 环境）**：`docker compose build/up`、Caddy 实际 TLS 与 header 行为、Postgres 容器备份/恢复/回滚、`create_host_path:false` 在不同 Compose 版本的兼容性。
