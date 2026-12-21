@@ -113,10 +113,11 @@ DEFER_TO: dict[str, frozenset[str]] = {
     "G01": frozenset({"B01", "F01", "F09", "G07", "L11"}),
     "G02": frozenset({"B04", "F03", "Z09"}),
     "G05": frozenset({"T06", "Z08"}),
+    "Z11": frozenset({"Z02"}),
 }
 
 
-SCOPED_NEGATION_RULES = frozenset({"T03", "G02", "Z11", "F01", "G01", "G05"})
+SCOPED_NEGATION_RULES = frozenset({"T03", "G02", "Z11", "Z15", "G09", "F01", "G01", "G05"})
 
 
 def _is_negated(

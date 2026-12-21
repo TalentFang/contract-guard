@@ -157,3 +157,21 @@ def test_auto_renew_and_unilateral_rent_increase_rules():
     rules = load_rules()
     hit = next(h for h in match_rules(_clauses("视为自动续租一年"), scenario="租房", rules=rules))
     assert "续租" in hit.rule.explain and hit.rule.fix
+
+
+def test_v22_semantic_fixes_specific_generic_and_overlap():
+    """QA holdout v2.2 回归：漏报语义边界、Z16 过触发与 G02/G09/Z15 否定作用域。"""
+    assert "B03" in _hit_ids("本产品仅报销医保目录内费用，年度免赔额一万元，且不保证续保。", "保险")
+    assert "T08" in _hit_ids("退课须先结清培训贷，贷款合同不因此解除。", "培训贷")
+    assert "L08" in _hit_ids("工作日延长工作时间安排调休代替加班费，不再支付加班费。", "劳动")
+    assert "L12" in _hit_ids("员工未提前通知即离职，公司不支付当月工资。", "劳动")
+    assert "Z13" in _hit_ids("承租人逾期付租的，按日以未付租金5%支付滞纳金。", "租房")
+    assert "Z15" in _hit_ids("诚意金转作中介费后不予退还。", "租房")
+    assert "G09" in _hit_ids("用户同意平台永久授权使用个人信息，不可撤销。", "通用")
+    assert "G02" in _hit_ids("自动续费默认勾选，未经用户主动选择开通。", "通用")
+    # 法律允许的否定/例外不应压制同句违规或误触发
+    assert "G02" not in _hit_ids("免费试用期到期前将提醒用户确认，用户可主动选择是否续费。", "通用")
+    assert "G09" not in _hit_ids("平台承诺不会将用户信息提供给无关第三方，用户可撤回授权。", "通用")
+    assert "Z16" in _hit_ids("承租人应向出租人支付三个月租金的押金。", "租房")
+    assert "Z16" not in _hit_ids("承租人欠租的，出租人可从押金中抵扣三个月租金。", "租房")
+    assert "Z16" not in _hit_ids("违约金为三个月租金。", "租房")
