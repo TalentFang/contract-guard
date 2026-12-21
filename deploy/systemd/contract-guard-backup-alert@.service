@@ -1,0 +1,10 @@
+[Unit]
+Description=contract-guard backup failure alert for %i
+Documentation=file:/opt/contract-guard/deploy/README.md
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=-/etc/contract-guard/backup.env
+ExecStart=/usr/local/libexec/contract-guard-alert.sh %i

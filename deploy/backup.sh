@@ -80,7 +80,18 @@ POSTGRES_DB=${POSTGRES_DB:-contract_guard}
 [ -n "${POSTGRES_PASSWORD:-}" ] || { echo "错误：$ENV_FILE 未设置 POSTGRES_PASSWORD" >&2; exit 1; }
 
 compose() {
-  docker compose --project-directory "$COMPOSE_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+  # COMPOSE_FILE 支持 Docker Compose 的冒号分隔多文件列表；CLI 的 -f 是单文件参数，
+  # 必须拆成多个 -f，不能把整个冒号串当成一个文件路径。
+  local -a files=() args=()
+  local item
+  IFS=: read -r -a files <<< "$COMPOSE_FILE"
+  for item in "${files[@]}"; do
+    [ -n "$item" ] || continue
+    [ -r "$item" ] || { echo "错误：COMPOSE_FILE 中的文件不存在或不可读: $item" >&2; return 1; }
+    args+=(-f "$item")
+  done
+  [ "${#args[@]}" -gt 0 ] || { echo "错误：COMPOSE_FILE 为空" >&2; return 1; }
+  docker compose --project-directory "$COMPOSE_DIR" "${args[@]}" --env-file "$ENV_FILE" "$@"
 }
 
 resolve_uploads_volume() {
@@ -122,8 +133,11 @@ work="$BACKUP_DIR/$TS"
 mkdir -m 700 -- "$work"
 
 echo "[1/5] 检查 postgres 服务..."
-if ! compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
-  echo "错误：postgres 服务未运行或未就绪，请先 docker compose up -d postgres" >&2
+# 不要用 2>&1 >/dev/null 吞掉 compose 报错：COMPOSE_FILE 路径错误/不可读、环境文件问题
+# 与 postgres 未就绪要区分，统一保留原始错误输出便于排查。
+if ! pg_out=$(compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" 2>&1); then
+  echo "错误：postgres 检查失败（可能是 COMPOSE_FILE 配置错误或 postgres 未运行/未就绪）；请检查 deploy 配置并确认已执行 docker compose up -d postgres" >&2
+  [ -n "$pg_out" ] && printf '%s\n' "$pg_out" >&2
   exit 1
 fi
 

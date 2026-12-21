@@ -1,0 +1,12 @@
+[Unit]
+Description=Run contract-guard encrypted offsite backup daily
+
+[Timer]
+# 按主机本地时区；建议主机设置为 Asia/Shanghai，即每日 03:30 低峰执行
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=5m
+Persistent=true
+Unit=contract-guard-backup.service
+
+[Install]
+WantedBy=timers.target

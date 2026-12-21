@@ -1,0 +1,30 @@
+# /etc/logrotate.d/contract-guard
+# contract-guard M3 日志轮转：Nginx 访问/错误日志默认保留 14 天。
+# 安装：
+#   sudo install -m 0644 deploy/logrotate/contract-guard /etc/logrotate.d/contract-guard
+#   sudo logrotate -d /etc/logrotate.d/contract-guard   # 语法/路径 dry-run
+# 注意：
+#   - 日志路径与 m3-nginx-cloud.example.conf / m3-nginx-local.example.conf 一致；
+#     如修改 Nginx access_log/error_log 路径，请同步修改本文件。
+#   - Debian/Ubuntu Nginx 日志属主通常为 root:adm、worker 为 www-data；RHEL/CentOS
+#     可能是 root:nginx，请按发行版调整 create 的组（或删除 create 由 Nginx 自行创建）。
+#   - 应用容器日志由 docker json-file (10MB x 5) 管理，不在此处轮转。
+/var/log/nginx/contract-guard.access.log
+/var/log/nginx/contract-guard.error.log
+/var/log/nginx/cg-local.access.log
+/var/log/nginx/cg-local.error.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 www-data adm
+    su root adm
+    sharedscripts
+    postrotate
+        if [ -f /run/nginx.pid ]; then
+            kill -USR1 "$(cat /run/nginx.pid)" 2>/dev/null || true
+        fi
+    endscript
+}

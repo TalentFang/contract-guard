@@ -8,6 +8,8 @@ ADMIN_TOKEN=${ADMIN_TOKEN:-}
 INSECURE=${SMOKE_INSECURE:-}
 TIMEOUT_SECONDS=${SMOKE_TIMEOUT_SECONDS:-20}
 POLL_SECONDS=${SMOKE_POLL_SECONDS:-60}
+PUBLIC_ONLY=0
+NO_ADMIN=0
 
 usage() {
   cat <<'EOF'
@@ -15,8 +17,14 @@ usage() {
   --base-url URL      被测站点地址（默认 https://localhost，也可用 BASE_URL）
   --admin-token TOKEN 可选：配置后执行完整业务链路（也可用 ADMIN_TOKEN 环境变量）
   --secure            https 下不使用 -k（默认 https 本地自签使用 -k，也可设 SMOKE_INSECURE=0）
+  --public            公网只读模式：禁止携带 ADMIN_TOKEN，仅跑只读检查与公网管理路径 404 边界检查
+  --no-admin          跳过完整业务链路（即使设置了 ADMIN_TOKEN）
   -h, --help          显示帮助
 
+公网 smoke 示例（不带 token）：
+  deploy/smoke.sh --base-url https://<DOMAIN> --secure --public
+完整业务链路（仅在本地 Nginx/隧道内网执行，admin 不经公网）：
+  deploy/smoke.sh --base-url http://127.0.0.1:8080 --admin-token "$ADMIN_TOKEN"
 完整链路会创建一个短文本合同任务并消耗 ADMIN_TOKEN 生成 1 个兑换码，随后删除该任务。
 EOF
 }
@@ -36,6 +44,8 @@ while [ $# -gt 0 ]; do
       ;;
     --admin-token=*) ADMIN_TOKEN=${1#*=}; shift ;;
     --secure) INSECURE=0; shift ;;
+    --public) PUBLIC_ONLY=1; NO_ADMIN=1; shift ;;
+    --no-admin) NO_ADMIN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "错误：未知参数 '$1'" >&2; usage >&2; exit 2 ;;
   esac
@@ -43,6 +53,10 @@ done
 
 BASE_URL=${BASE_URL%/}
 [ -n "$BASE_URL" ] || { echo "错误：BASE_URL 不能为空" >&2; exit 2; }
+if [ "$PUBLIC_ONLY" -eq 1 ] && [ -n "$ADMIN_TOKEN" ]; then
+  echo "错误：--public 公网模式禁止提供 ADMIN_TOKEN（公网管理路径应 404；管理/完整链路请用本地 Nginx 或隧道内网地址）" >&2
+  exit 2
+fi
 command -v curl >/dev/null 2>&1 || { echo "错误：未找到 curl" >&2; exit 1; }
 
 CURL=(curl -sS --max-time "$TIMEOUT_SECONDS")
@@ -86,6 +100,17 @@ check_status() {
     return 0
   fi
   pass "$name: GET $path -> $code"
+}
+
+check_boundary() {
+  # 公网管理边界：使用 --path-as-is 保留原始路径变体，期望一律 404
+  local path=$1 expected=404 out="$TMP_DIR/body" code
+  code=$("${CURL[@]}" --path-as-is -o "$out" -w '%{http_code}' "$BASE_URL$path" 2>/dev/null || echo 000)
+  if [ "$code" = "$expected" ]; then
+    pass "公网管理边界: GET $path -> $code"
+  else
+    fail "公网管理边界: GET $path 期望 $expected，实际 $code"
+  fi
 }
 
 json_get() {
@@ -173,7 +198,20 @@ else
   fail "收款码路径 /assets/payment-qr.jpg 状态异常: $qr_code"
 fi
 
-if [ -z "$ADMIN_TOKEN" ]; then
+if [ "$PUBLIC_ONLY" -eq 1 ]; then
+  echo "[2.1/3] 公网管理路径边界检查（必须全部 404，且不发送 admin token）"
+  for p in /api/v1/admin /api/v1/admin/ /api/v1/admin/stats /api/v1/admin/foo '/api/v1/admin?x=1' //api/v1/admin /api/v1/admin%2fstats /api/v1/admin%2Fstats /api/v1/admin%252fstats /api/v1/%61dmin/stats /api/v1/Admin/stats /admin /admin/foo; do
+    check_boundary "$p"
+  done
+fi
+
+if [ "$NO_ADMIN" -eq 1 ]; then
+  if [ "$PUBLIC_ONLY" -eq 1 ]; then
+    echo "[3/3] 公网只读模式：跳过管理/完整业务链路（管理链路仅在本地/隧道内网执行）"
+  else
+    echo "[3/3] --no-admin：跳过管理/完整业务链路"
+  fi
+elif [ -z "$ADMIN_TOKEN" ]; then
   echo "[3/3] 未提供 ADMIN_TOKEN，跳过上传/报告/兑换/删除链路（设置 ADMIN_TOKEN 或 --admin-token 可启用）"
 else
   echo "[3/3] 业务链路：创建任务 -> 锁定报告 -> 生成兑换码 -> 解锁 -> 删除"

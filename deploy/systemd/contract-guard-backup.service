@@ -1,0 +1,25 @@
+[Unit]
+Description=contract-guard daily encrypted offsite backup
+Documentation=file:/opt/contract-guard/deploy/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+# 失败不静默：服务非零退出标记 failed，并触发告警模板单元
+OnFailure=contract-guard-backup-alert@%n.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/contract-guard
+EnvironmentFile=/etc/contract-guard/backup.env
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+# 环境文件/脚本/密钥权限在执行前校验（失败即非零退出并触发 OnFailure）
+ExecStartPre=/usr/bin/test -r /etc/contract-guard/prod.env
+ExecStartPre=/usr/bin/test -r /etc/contract-guard/backup.env
+ExecStartPre=/usr/bin/test -x /opt/contract-guard/deploy/backup-offsite.sh
+ExecStart=/opt/contract-guard/deploy/backup-offsite.sh --env-file /etc/contract-guard/prod.env --backup-dir ${BACKUP_DIR}
+# 成功后保留加密包并已删除当前明文目录；任何失败保留明文并由脚本非零退出，不静默吞错

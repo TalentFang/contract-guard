@@ -16,9 +16,14 @@
 | `.dockerignore` | 防止 `.env`、数据、测试与杂物进入 API/worker 镜像 |
 | `Caddyfile` 与 `Dockerfile` | API/worker 镜像使用 `python:3.11-slim`，非 root `appuser` |
 | `deploy/backup.sh` | PostgreSQL `pg_dump -Fc` + uploads 卷 tar.gz + `SHA256SUMS` + 可选异地复制 |
-| `deploy/restore.sh` | 显式 `--confirm`，临时库验证后恢复生产库与 uploads 卷，不删卷 |
+| `deploy/backup-offsite.sh` | M3 异地加密备份包装：`backup.sh` → `age` 整包加密 → `rclone` 上传+校验 → 删除本地明文目录 |
+| `deploy/restore.sh` | `--confirm` 临时库验证后恢复生产库与 uploads 卷（不删卷）；`--verify-only` 仅做可读性与临时库导入校验（不停止服务/不覆盖生产） |
 | `deploy/rollback.sh` | 按 git commit/tag 回滚（`checkout --detach` + `compose up -d --build`）并健康检查 |
-| `deploy/smoke.sh` | 部署后健康/深链/静态安全冒烟，配置 `ADMIN_TOKEN` 后跑完整业务链路 |
+| `deploy/smoke.sh` | 部署后健康/深链/静态安全冒烟；`--public` 公网只读+管理路径 404 边界检查（禁止带 token）；本地/隧道内网带 `ADMIN_TOKEN` 跑完整业务链路 |
+| `deploy/logrotate/contract-guard` | 可安装的 logrotate 配置：Nginx 云端/本地访问与错误日志每日轮转、保留 14 天、压缩并 USR1 重开 |
+| `deploy/systemd/contract-guard-backup.service` / `.timer` | 可安装的 systemd oneshot + 每日 03:30 定时器：执行 `backup-offsite.sh` 加密异地备份 |
+| `deploy/systemd/backup.env.example` | `/etc/contract-guard/backup.env` 样例（age 公钥、rclone remote、保留天数、告警 webhook 占位符） |
+| `deploy/systemd/contract-guard-backup-alert@.service` / `contract-guard-alert.sh` | 备份失败告警模板单元与脚本：写 journal，配置 `ALERT_WEBHOOK_URL` 时发 webhook，失败不静默 |
 | `deploy/.gitignore` | 忽略运行期 `RELEASE`、`backups/`、`private/` |
 
 前端仓库新增/修改：`web/server.mjs`、`web/Dockerfile`、`web/tests/server-runtime.test.mjs`（详见前端仓库 PR）。
@@ -124,7 +129,7 @@ ADMIN_TOKEN=... deploy/smoke.sh --base-url https://localhost --admin-token "$ADM
    - `DOMAIN`、`ACME_EMAIL` **必填**（生产不允许缺省 `internal` 自签：填真实域名与非 internal 邮箱，如 `ops@example.com`；请确保 80/443 可从公网访问以完成 ACME）
    - `CORS_ORIGINS` **必填**：`https://<DOMAIN>`（多个来源逗号分隔；不得含 `*` 或 localhost）
    - `API_BASE=https://<DOMAIN>`（生产非 localhost 域可留空依赖同源；建议显式设置避免多域/预览域歧义）
-   - `OCR_ENABLED`、LLM/VLM Key 按需配置；仅当经由 CDN/反代时设置 `TRUSTED_PROXIES`
+   - `OCR_ENABLED`、LLM/VLM Key 按需配置；仅当经由 CDN/反代时设置 `TRUSTED_PROXIES`，只写精确反代 IP/网关 `/32`（例如 `<CLOUD_TAILSCALE_IP>/32,<DOCKER_GATEWAY_IP>/32,127.0.0.1,::1`，不要用 `172.16.0.0/12` 宽网段）
    - `PAYMENT_QR_URL=/assets/payment-qr.jpg`、`PAYMENT_QR_FILE=/data/private/payment-qr.jpg`，并把真实收款码放到
      `/opt/contract-guard/private/payment-qr.jpg`（`chown 1000:1000` 且 `chmod 600`，与 web 容器 `USER node` uid 1000 一致；`PAYMENT_QR_HOST_PATH` 可在 env 文件中覆盖）。`deploy/preflight.sh` 会读取 env 中的 `PAYMENT_QR_HOST_PATH`，并按容器 uid 1000 的权限校验可读性（以 root 运行也不会因特权误判）。
 3. 上线前预检（缺失生产必填项或弱配置直接失败），再首次部署：
@@ -133,11 +138,14 @@ ADMIN_TOKEN=... deploy/smoke.sh --base-url https://localhost --admin-token "$ADM
 deploy/preflight.sh /etc/contract-guard/prod.env
 docker compose --env-file /etc/contract-guard/prod.env up -d --build
 docker compose --env-file /etc/contract-guard/prod.env ps
-deploy/smoke.sh --base-url https://<DOMAIN> --admin-token "$(grep '^ADMIN_TOKEN=' /etc/contract-guard/prod.env | cut -d= -f2-)"
+# 公网只读冒烟：不带 admin token（公网 /api/v1/admin 及子路径应一律 404）
+deploy/smoke.sh --base-url https://<DOMAIN> --secure --public
+# 管理/完整业务链路：仅在本地 Nginx 或隧道内网执行（不要把 ADMIN_TOKEN 发到公网）
+deploy/smoke.sh --base-url http://127.0.0.1:8080 --admin-token "$(grep '^ADMIN_TOKEN=' /etc/contract-guard/prod.env | cut -d= -f2-)"
 ```
 
 4. 更新部署：`deploy/backup.sh` → `git fetch && git checkout <tag>`（对应发布版）→
-   `docker compose --env-file /etc/contract-guard/prod.env up -d --build` → `deploy/smoke.sh`。
+   `docker compose --env-file /etc/contract-guard/prod.env up -d --build` → 公网只读 `deploy/smoke.sh --public`（管理链路在本地/隧道内网执行）。
 5. 安全要点：api 端口仅绑定 `127.0.0.1`（可删该 mapping 由 Caddy 内网访问）；postgres 不发布宿主端口；所有服务日志
    `json-file` 轮转（10MB × 5）；web 容器以 `node` 用户运行。
 
@@ -186,6 +194,14 @@ OFFSITE_COPY_CMD='rclone copy "$BACKUP_WORK_DIR" remote:contract-guard/$(basenam
 - `SHA256SUMS`：以上文件校验和；备份中即校验 `pg_restore --list` 与 `tar -tzf`
 - 旧备份按保留天数与份数清理；任何失败非 0 退出并清理未完成目录。
 - 建议 cron/systemd timer 每日执行；`pg_dump` 期间数据库仍在线。
+- 生产（尤其 M3 本地托管）推荐用 `deploy/backup-offsite.sh` 一步完成加密上传与明文清理：
+
+```bash
+AGE_RECIPIENT='age1...' OFFSITE_RCLONE_REMOTE='r2:contract-guard-backups' \
+  deploy/backup-offsite.sh --env-file /etc/contract-guard/prod.env
+```
+
+  `backup-offsite.sh` 在 `backup.sh` 成功后校验 `SHA256SUMS`，将整包 `tar | age -r <公钥>` 加密到 `$BACKUP_DIR/encrypted/`，生成 `.sha256`，用 `rclone copyto` 上传并 `rclone check`，**全部成功后才删除当前明文目录**；失败时保留明文并报错。`age` 私钥仅离线/root 保管，不入库、不上云；异地保留用对象存储生命周期（建议 30–90 天），本地加密包默认保留 30 天（`BACKUP_ENCRYPTED_KEEP_DAYS`）。详见 M3 方案 §4.6。
 
 ### 6.2 恢复 `deploy/restore.sh`
 
@@ -195,12 +211,24 @@ deploy/restore.sh --env-file /etc/contract-guard/prod.env \
   --backup-dir /var/backups/contract-guard/20261220T130000Z --confirm
 ```
 
-流程：校验 `SHA256SUMS`（若存在）→ 确保 postgres 运行并停止 `api`/`worker` → 校验 `pg_restore --list`
-→ 创建临时库 `restore_check_*` 完整导入校验表数量后删除临时库 → 对生产库执行
+流程（`--confirm`）：校验 `SHA256SUMS`（若存在）→ 确保 postgres 运行 → 校验 `pg_restore --list`
+→ 创建临时库 `restore_check_*` 完整导入校验表数量后删除临时库 → 停止 `api`/`worker` → 对生产库执行
 `pg_restore --clean --if-exists --no-owner --exit-on-error` → 校验 `uploads.tar.gz` 后清空 uploads 卷**内容**并解压
 → `docker compose up -d` → 轮询 `http://127.0.0.1:${API_PORT}/api/v1/health`。
 **不会删除任何 Docker 卷**；若校验失败会保持 api/worker 停止并在报错后退出，修复后重新执行恢复或手工 `docker compose up -d`。
-恢复后请按脚本提示执行 `smoke.sh` 与人工业务检查。
+恢复后请按脚本提示执行公网只读 `smoke.sh --public`、本地完整链路与人工业务检查。
+
+**非破坏性恢复演练（`--verify-only`，月度演练推荐）**：
+
+```bash
+deploy/restore.sh --env-file /etc/contract-guard/prod.env \
+  --backup-dir /var/backups/contract-guard/20261220T130000Z --verify-only
+```
+
+只做 `SHA256SUMS`、`pg_restore --list`、临时库导入与 `uploads.tar.gz` 可读性校验，**不停止 api/worker、不修改生产库与 uploads 卷**。
+真正的端到端恢复演练请在独立 Compose project/测试主机/临时目录恢复 DB+uploads，或按 M3 方案在恢复窗口内审批后执行 `--confirm`（执行前先备份）。
+
+**Compose 文件列表**：`COMPOSE_FILE` 支持冒号分隔多个文件（如 `docker-compose.yml:docker-compose.local.yml`），脚本会拆成多个 `-f` 参数；执行前确认 `docker compose ... config --services` 只包含所需服务。
 
 ### 6.3 回滚 `deploy/rollback.sh`
 
@@ -214,7 +242,7 @@ deploy/rollback.sh <target_git_sha_or_tag> --confirm \
 - 校验目标 commit 存在于本地仓库、工作区干净（`deploy/RELEASE` 已忽略）；
 - 默认只提示先备份；加 `--backup`（或 `ROLLBACK_BACKUP=1`）会在切换前调用 `backup.sh`；
 - 记录/校验 `deploy/RELEASE`（`STATUS/LAST_DEPLOYED_SHA/TARGET/PREVIOUS_SHA/UPDATED_AT`，可用 `RELEASE_FILE` 覆盖）；
-- `git checkout --detach <sha>` → `docker compose up -d --build` → 轮询 API `/api/v1/health` 与经 Caddy 的 `https://$DOMAIN/healthz`；
+- `git checkout --detach <sha>` → `docker compose up -d --build` → 轮询 API `/api/v1/health` 与 Web `/healthz`；默认经 Caddy 检查 `https://$DOMAIN/healthz`，M3 本地 Nginx 拓扑可设 `WEB_HEALTH_URL=http://127.0.0.1:5173/healthz`（或 `http://127.0.0.1:8080/healthz`）覆盖；
 - 失败会写入 `STATUS=failed` 并打印上一版本 SHA 与恢复命令；**不会 `down -v`、不删数据卷**。
 - 数据库结构兼容性：若旧版本代码不兼容新库结构，需配合备份/恢复（先 `backup.sh`，必要时按 6.2 恢复对应备份）。
 - 回滚后仓库处于 detached HEAD；继续开发/发布请 checkout 对应分支或新 tag。
@@ -223,15 +251,53 @@ deploy/rollback.sh <target_git_sha_or_tag> --confirm \
 ### 6.4 冒烟 `deploy/smoke.sh`
 
 ```bash
-deploy/smoke.sh --base-url https://staging.example.com --admin-token "$ADMIN_TOKEN"
-# 生产证书可信时加 --secure（或 SMOKE_INSECURE=0）；不传 --admin-token 只跑只读检查
+# 公网只读冒烟（不带 token；--public 会拒绝 ADMIN_TOKEN，并检查公网管理路径全部 404）
+deploy/smoke.sh --base-url https://<DOMAIN> --secure --public
+# 本地/隧道内网完整业务链路（admin 只在本地 Nginx 或隧道内网访问）
+deploy/smoke.sh --base-url http://127.0.0.1:8080 --admin-token "$ADMIN_TOKEN"
+# 仅只读（不带 token，也不做公网边界检查）：
+deploy/smoke.sh --base-url https://staging.example.com --no-admin
 ```
 
 - 只读：API health、web `/healthz`、`/`、`/upload`、`/report/smoke-test-id`、`/checkout`、`/privacy`、
   `/assets/config.js`、`/assets/payment-qr.svg`、`/server.mjs` 与 `/package.json` 404、检查 `/assets/payment-qr.jpg` 状态；
-- 带 `ADMIN_TOKEN`：POST `text_payload` 创建任务 → 轮询到 `done` → 校验未解锁时 `unlocked=false` 且仅 1 条完整高风险 →
+- `--public` 额外检查 `/api/v1/admin`、`/api/v1/admin/`、`/api/v1/admin/stats`、`/api/v1/admin/foo`、`/api/v1/admin?x=1`、`//api/v1/admin`、`/api/v1/admin%2fstats`、`/api/v1/admin%2Fstats`、`/api/v1/admin%252fstats`、`/api/v1/%61dmin/stats`、`/api/v1/Admin/stats`、`/admin`、`/admin/foo` 全部 404（不发送 `X-Admin-Token`）；
+- 带 `ADMIN_TOKEN`（本地/隧道内网）：POST `text_payload` 创建任务 → 轮询到 `done` → 校验未解锁时 `unlocked=false` 且仅 1 条完整高风险 →
   `POST /api/v1/admin/redeem-codes` 生成 1 个码 → `POST /api/v1/jobs/{id}/redeem` → 校验 `unlocked=true` 且无锁定条目 →
   `DELETE /api/v1/jobs/{id}` → 再查 404。会消耗 1 个兑换码并删除该任务。
+- **禁止**把带 `--admin-token` 的 smoke 指向公网域名：云端 Nginx 对管理路径一律 404，完整链路必然失败，且会把 token 发到公网入口。
+
+### 6.5 日志轮转与定时加密异地备份（systemd + logrotate）
+
+本目录提供可直接安装的单元/配置；安装前先按 M3 方案准备好 `/etc/contract-guard/prod.env`、`/etc/contract-guard/backup.env`、`/etc/contract-guard/rclone.conf` 与 age 密钥。
+
+```bash
+# 1) 日志轮转（Nginx 访问/错误日志保留 14 天；路径与 M3 Nginx 模板一致）
+sudo install -m 0644 deploy/logrotate/contract-guard /etc/logrotate.d/contract-guard
+sudo logrotate -d /etc/logrotate.d/contract-guard     # dry-run 校验，不实际切割
+
+# 2) 备份环境文件（0600 root:root；替换占位符）
+sudo install -d -m 0700 /etc/contract-guard
+sudo install -m 0600 -o root -g root deploy/systemd/backup.env.example /etc/contract-guard/backup.env
+sudoedit /etc/contract-guard/backup.env
+sudo chmod 600 /etc/contract-guard/backup.env /etc/contract-guard/rclone.conf /etc/contract-guard/age-identity.txt
+
+# 3) 安装 systemd 单元与告警脚本
+sudo install -m 0755 deploy/systemd/contract-guard-alert.sh /usr/local/libexec/contract-guard-alert.sh
+sudo install -m 0644 deploy/systemd/contract-guard-backup.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/contract-guard-backup.timer /etc/systemd/system/
+sudo install -m 0644 'deploy/systemd/contract-guard-backup-alert@.service' /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now contract-guard-backup.timer
+systemctl list-timers contract-guard-backup.timer --no-pager
+journalctl -u contract-guard-backup.service -n 50 --no-pager
+```
+
+- 执行用户为 `root`（需要 docker/Compose 与 `/etc/contract-guard/*` 读取）；服务 `UMask=0077`、`TimeoutStartSec=2h`。
+- 手动验证一次：`sudo systemctl start contract-guard-backup.service`，随后 `systemctl status` 与 `journalctl -u contract-guard-backup.service -n 100 --no-pager` 应成功；查看 `/var/backups/contract-guard/encrypted/` 与 `rclone ls <remote>` 确认加密包/校验和已上传，且当前明文目录已删除。
+- 失败语义：备份脚本非零退出 → 服务标记 `failed` → `OnFailure=contract-guard-backup-alert@%n.service` 调用告警脚本写 journal；若 `ALERT_WEBHOOK_URL` 已配置且 webhook 失败，告警脚本也非零退出（不静默）。`systemctl --failed` 应纳入巡检。
+- `backup.env` 含 age 公钥、rclone remote、保留天数与可选告警 webhook；age 私钥路径 `AGE_IDENTITY_FILE` 仅恢复/演练使用，权限 `600`，不放在备份目录、不上传云端。
+- 日志路径若调整，需同步修改 `deploy/logrotate/contract-guard` 与 Nginx 模板；RHEL 系日志组可能为 `nginx`，请相应调整 `create`/`su`。
 
 ## 7. 本次无 Docker 环境的验证记录
 

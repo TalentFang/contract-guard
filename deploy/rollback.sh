@@ -9,6 +9,7 @@ COMPOSE_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 COMPOSE_FILE=${COMPOSE_FILE:-"$COMPOSE_DIR/docker-compose.yml"}
 ENV_FILE=${ENV_FILE:-/etc/contract-guard/prod.env}
 RELEASE_FILE=${RELEASE_FILE:-"$COMPOSE_DIR/deploy/RELEASE"}
+WEB_HEALTH_URL=${WEB_HEALTH_URL:-}
 TARGET_ARG=""
 CONFIRMED=0
 WITH_BACKUP=0
@@ -21,6 +22,12 @@ usage() {
   --backup            回滚部署前先执行 deploy/backup.sh（可用 ROLLBACK_BACKUP=1 代替）
   --release-file FILE 记录部署版本的 RELEASE 文件路径（默认 deploy/RELEASE，已 gitignore）
   -h, --help          显示帮助
+
+可选环境变量：
+  COMPOSE_FILE        支持冒号分隔多个 Compose 文件（脚本会拆成多个 -f 参数）
+  WEB_HEALTH_URL      覆盖 Web 健康检查 URL；M3 本地 Nginx 拓扑可设为
+                      http://127.0.0.1:5173/healthz 或 http://127.0.0.1:8080/healthz
+                      （默认沿用 Caddy 拓扑的 https://${DOMAIN}:${HTTPS_PORT}/healthz）
 
 说明：采用 git checkout --detach <target> 后 docker compose up -d --build 的方式回滚；
       RELEASE 文件记录最近一次成功部署的目标 SHA 与时间，便于审计。不会执行 down -v。
@@ -97,7 +104,17 @@ else
 fi
 
 compose() {
-  docker compose --project-directory "$COMPOSE_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+  # COMPOSE_FILE 支持冒号分隔多文件；拆成多个 -f，避免把冒号串当作单个文件路径。
+  local -a files=() args=()
+  local item
+  IFS=: read -r -a files <<< "$COMPOSE_FILE"
+  for item in "${files[@]}"; do
+    [ -n "$item" ] || continue
+    [ -r "$item" ] || { echo "错误：COMPOSE_FILE 中的文件不存在或不可读: $item" >&2; return 1; }
+    args+=(-f "$item")
+  done
+  [ "${#args[@]}" -gt 0 ] || { echo "错误：COMPOSE_FILE 为空" >&2; return 1; }
+  docker compose --project-directory "$COMPOSE_DIR" "${args[@]}" --env-file "$ENV_FILE" "$@"
 }
 
 write_release() {
@@ -167,7 +184,12 @@ fi
 
 web_ok=0
 for _i in $(seq 1 60); do
-  if curl -kfsS --max-time 5 --resolve "${DOMAIN_VALUE}:${HTTPS_PORT_VALUE}:127.0.0.1" \
+  if [ -n "$WEB_HEALTH_URL" ]; then
+    if curl -fsS --max-time 5 "$WEB_HEALTH_URL" >/dev/null 2>&1; then
+      web_ok=1
+      break
+    fi
+  elif curl -kfsS --max-time 5 --resolve "${DOMAIN_VALUE}:${HTTPS_PORT_VALUE}:127.0.0.1" \
     "https://${DOMAIN_VALUE}:${HTTPS_PORT_VALUE}/healthz" >/dev/null 2>&1; then
     web_ok=1
     break
@@ -176,8 +198,12 @@ for _i in $(seq 1 60); do
 done
 if [ "$web_ok" -ne 1 ]; then
   write_release failed "$TARGET_SHA" "$TARGET_ARG" "$PREV_SHA"
-  echo "错误：Web/HTTPS 健康检查失败（https://${DOMAIN_VALUE}:${HTTPS_PORT_VALUE}/healthz）" >&2
-  echo "排查: docker compose logs --tail=100 caddy web" >&2
+  if [ -n "$WEB_HEALTH_URL" ]; then
+    echo "错误：Web 健康检查失败（$WEB_HEALTH_URL）" >&2
+  else
+    echo "错误：Web/HTTPS 健康检查失败（https://${DOMAIN_VALUE}:${HTTPS_PORT_VALUE}/healthz）" >&2
+  fi
+  echo "排查: docker compose logs --tail=100 web" >&2
   echo "恢复上一版本命令: $SCRIPT_DIR/rollback.sh $PREV_SHA --confirm" >&2
   exit 1
 fi
@@ -185,4 +211,5 @@ fi
 write_release success "$TARGET_SHA" "$TARGET_ARG" "$PREV_SHA"
 echo "回滚成功：$TARGET_ARG ($TARGET_SHA)"
 echo "版本记录已写入: $RELEASE_FILE"
-echo "建议执行冒烟: $SCRIPT_DIR/smoke.sh --base-url https://${DOMAIN_VALUE}"
+echo "建议执行公网只读冒烟（不带 admin token）: $SCRIPT_DIR/smoke.sh --base-url https://${DOMAIN_VALUE} --secure --public"
+echo "管理/完整业务链路请在本地或隧道内网执行: $SCRIPT_DIR/smoke.sh --base-url http://127.0.0.1:8080 --admin-token <LOCAL_ADMIN_TOKEN>"
