@@ -171,6 +171,9 @@ def test_v22_semantic_fixes_specific_generic_and_overlap():
     assert "G02" in _hit_ids("自动续费默认勾选，未经用户主动选择开通。", "通用")
     # 法律允许的否定/例外不应压制同句违规或误触发
     assert "G02" not in _hit_ids("免费试用期到期前将提醒用户确认，用户可主动选择是否续费。", "通用")
+    assert "G02" not in _hit_ids("用户可自行选择是否续费，不默认勾选自动续费。", "通用")
+    assert "G02" not in _hit_ids("默认不勾选自动续费，用户可主动选择开通。", "通用")
+    assert "G02" not in _hit_ids("本产品不得默认勾选自动续费，续费前提醒用户并允许取消。", "通用")
     assert "G09" not in _hit_ids("平台承诺不会将用户信息提供给无关第三方，用户可撤回授权。", "通用")
     assert "Z16" in _hit_ids("承租人应向出租人支付三个月租金的押金。", "租房")
     assert "Z16" not in _hit_ids("承租人欠租的，出租人可从押金中抵扣三个月租金。", "租房")
