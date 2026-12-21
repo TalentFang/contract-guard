@@ -47,6 +47,11 @@ from .schemas import (
     WxLoginRequest,
 )
 from .services.pipeline import _job_paths, cleanup_expired, process_job
+from .services.analytics import (
+    cleanup_expired_events,
+    normalize_anon_id,
+    record_server_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +73,7 @@ _RATE_LIMITS: dict[str, tuple[int, float]] = {
     "job_read": (600, 60.0),
     "export_delete": (60, 3600.0),
     "events": (120, 60.0),
+    "admin": (60, 60.0),
 }
 _RATE_MESSAGE = "请求过于频繁，请稍后再试"
 _REDEEM_ERROR = "兑换码无效或已使用"
@@ -85,6 +91,7 @@ def _rate_limits_from_settings(settings: Settings) -> dict[str, tuple[int, float
         # export 与 delete 合计 60 次/小时/IP 共用同一桶
         "export_delete": (max(1, settings.rate_limit_export_delete_per_hour), 3600.0),
         "events": (max(1, settings.rate_limit_events_per_minute), 60.0),
+        "admin": (max(1, settings.rate_limit_admin_per_minute), 60.0),
     }
 
 
@@ -121,6 +128,10 @@ def _start_cleanup_thread(stop: threading.Event, settings: Settings) -> None:
                 cleanup_expired(settings)
             except Exception:
                 logger.warning("cleanup_expired failed", exc_info=True)
+            try:
+                cleanup_expired_events(settings)
+            except Exception:
+                logger.warning("cleanup_expired_events failed", exc_info=True)
 
     threading.Thread(target=_loop, name="retention-cleanup", daemon=True).start()
 
@@ -146,8 +157,14 @@ def create_app() -> FastAPI:
         # 浏览器扩展页面的 Origin 是 chrome-extension://<id>，不在固定列表里，单独放行
         allow_origin_regex=r"^(chrome-extension|moz-extension)://[A-Za-z0-9._-]+$",
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "Accept",
+            "X-CG-Anon-Id",
+            "X-CG-Session-Id",
+            "Authorization",
+        ],
     )
 
     @app.middleware("http")
@@ -160,6 +177,9 @@ def create_app() -> FastAPI:
         return response
 
     _register_routes(app)
+    from .analytics_routes import router as analytics_router
+
+    app.include_router(analytics_router)
     return app
 
 
@@ -431,6 +451,7 @@ def _serialize_job(session: Session, job: Job) -> dict:
         "id": job.id,
         "status": job.status,
         "error": job.error,
+        "track_id": job.analytics_id,
         "report": report.model_dump() if report else None,
     }
 
@@ -600,6 +621,8 @@ def _register_routes(app: FastAPI) -> None:
     ) -> dict:
         settings = get_settings()
         user = _optional_user(request, session)
+        anon_hdr = normalize_anon_id(request.headers.get("x-cg-anon-id"))
+        session_hdr = normalize_anon_id(request.headers.get("x-cg-session-id"))
         has_text = bool(text_payload and text_payload.strip())
         uploads = [f for f in (files or []) if f is not None]
         append_mode = bool(job_id and job_id.strip()) and not has_text
@@ -709,6 +732,8 @@ def _register_routes(app: FastAPI) -> None:
                 user_id=user.id if user else "",
                 scenario=(((scenario or "auto").strip() or "auto")[:20]),
                 revision=0,
+                anon_id=anon_hdr,
+                session_id=session_hdr,
                 expires_at=utcnow() + dt.timedelta(days=settings.retention_days),
             )
             session.add(job)
@@ -759,6 +784,8 @@ def _register_routes(app: FastAPI) -> None:
                         finished_at=None,
                         payload=None,
                         revision=expected_revision + 1,
+                        anon_id=job.anon_id or anon_hdr,
+                        session_id=job.session_id or session_hdr,
                         expires_at=utcnow() + dt.timedelta(days=settings.retention_days),
                     )
                 )
@@ -790,9 +817,17 @@ def _register_routes(app: FastAPI) -> None:
             _cleanup_paths(saved_paths)
             raise
 
+        # 服务端权威事件 upload_success（幂等，失败不影响主流程）
+        try:
+            record_server_event(session, job, "upload_success")
+            session.commit()
+        except Exception:  # noqa: BLE001
+            session.rollback()
+            logger.warning("upload_success event skipped", exc_info=False)
+
         if settings.worker_inline:
             background_tasks.add_task(process_job, job.id)
-        return {"job_id": job.id, "status": "queued"}
+        return {"job_id": job.id, "status": "queued", "track_id": job.analytics_id}
 
     # ── 查询任务/报告 ──
 
@@ -828,6 +863,11 @@ def _register_routes(app: FastAPI) -> None:
         if settings.allow_mock_payment and code in MOCK_REDEEM_CODES:
             session.add(Entitlement(job_id=job.id, kind="mock_payment", code=code))
             session.commit()
+            try:
+                record_server_event(session, job, "unlock")
+                session.commit()
+            except Exception:  # noqa: BLE001
+                session.rollback()
             return {"unlocked": True}
         now = utcnow()
         # 直接条件更新原子占用：UPDATE ... WHERE used_at IS NULL，查 rowcount 防并发双花
@@ -843,6 +883,11 @@ def _register_routes(app: FastAPI) -> None:
         if claimed.rowcount == 1:
             session.add(Entitlement(job_id=job.id, kind="redeem", code=code))
             session.commit()
+            try:
+                record_server_event(session, job, "unlock")
+                session.commit()
+            except Exception:  # noqa: BLE001
+                session.rollback()
             return {"unlocked": True}
 
         # 无效/已用/过期/不存在统一 400 文案，避免枚举兑换码；失败计入限流
@@ -895,33 +940,7 @@ def _register_routes(app: FastAPI) -> None:
             headers={"Content-Disposition": f'attachment; filename="report-{job.id[:8]}.md"'},
         )
 
-    # ── 埋点 ──
-
-    @app.post("/api/v1/events", status_code=202)
-    def record_event(
-        body: EventRequest, request: Request, session: Session = Depends(db.get_db)
-    ) -> dict:
-        _enforce_rate_limit(request, "events")
-        user = _optional_user(request, session)
-        if body.job_id:
-            job = session.get(Job, body.job_id)
-            if job is None:
-                raise HTTPException(400, "任务不存在")
-            _authorize_job(job, user)
-        session.add(
-            Event(
-                name=body.name.strip()[:40],
-                user_id=user.id if user else None,
-                # 匿名任务凭 job_id 作为能力凭证访问：埋点不落库 job_id，避免日志/数据泄露
-                job_id=None,
-                utm_source=body.utm_source,
-                utm_medium=body.utm_medium,
-                utm_campaign=body.utm_campaign,
-                props=body.props,
-            )
-        )
-        session.commit()
-        return {"ok": True}
+    # ── 埋点（M2 统一协议见 app/analytics_routes.py，已通过 include_router 接入） ──
 
     # ── 管理端：批量生成兑换码 ──
 
@@ -979,6 +998,11 @@ def _register_routes(app: FastAPI) -> None:
         if not _job_unlocked(session, job.id):
             session.add(Entitlement(job_id=job.id, kind="mock_payment"))
             session.commit()
+            try:
+                record_server_event(session, job, "unlock")
+                session.commit()
+            except Exception:  # noqa: BLE001
+                session.rollback()
         return {"unlocked": True}
 
 

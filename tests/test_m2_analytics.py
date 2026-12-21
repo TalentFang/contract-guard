@@ -1,0 +1,502 @@
+"""M2 B 线（埋点漏斗）验收测试：协议/校验/防伪/幂等/迁移/查询/清理/安全边界。"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+
+import pytest
+from sqlalchemy import inspect, text
+
+
+def _events(client, payload, headers=None):
+    return client.post("/api/v1/events", json=payload, headers=headers or {})
+
+
+def _db_rows():
+    from app import db
+    from app.models import Event
+
+    with db.get_session_factory()() as session:
+        return session.query(Event).order_by(Event.id.asc()).all()
+
+
+def _insert_event(
+    *,
+    name: str,
+    anon_id: str | None = None,
+    created_at: dt.datetime | None = None,
+    source: str = "web",
+    event_id: str | None = None,
+    utm_source: str | None = None,
+    job_ref: str | None = None,
+    props: dict | None = None,
+):
+    from app import db
+    from app.models import Event, utcnow
+
+    with db.get_session_factory()() as session:
+        row = Event(
+            name=name,
+            event_id=event_id or f"test-{name}-{dt.datetime.now().timestamp()}-{id(object())}",
+            source=source,
+            anon_id=anon_id,
+            created_at=created_at or utcnow(),
+            utm_source=utm_source,
+            job_ref=job_ref,
+            props=props or {},
+        )
+        session.add(row)
+        session.commit()
+        return row.id
+
+
+def _make_job(client, text="第一条 租赁期限：一年。\n第二条 押金：5000元不予退还。"):
+    resp = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps({"blocks": [{"page_no": 1, "text": text}], "filename": "a.txt"})},
+    )
+    assert resp.status_code == 202, resp.text
+    return resp.json()
+
+
+# ── 事件协议 ──
+
+
+def test_event_validation_400_and_413(client, monkeypatch):
+    assert _events(client, {"name": ""}).status_code == 400
+    assert _events(client, {"name": "x" * 41}).status_code == 400
+    assert _events(client, {"name": "visit", "event_id": "bad id!"}).status_code == 400
+    assert _events(client, {"name": "visit", "props": "not-object"}).status_code == 400
+    assert _events(client, {"name": "visit", "props": {"a": {"nested": 1}}}).status_code == 400
+    assert _events(client, {"name": "visit", "props": {f"k{i}": 1 for i in range(11)}}).status_code == 400
+    assert _events(client, {"name": "visit", "props": {"x": "a" * 201}}).status_code == 400
+    assert _events(client, {"name": "visit", "props": {"x": "y" * 1100}}).status_code == 400
+    assert _events(client, {"name": "visit", "utm": "not-object"}).status_code == 400
+    assert _events(client, {"name": "visit", "occurred_at": "not-a-date"}).status_code == 400
+    assert _events(client, {"name": "visit", "job_id": 123}).status_code == 400
+    assert _events(client, {"name": "visit", "job_id": "x" * 33}).status_code == 400
+    assert client.post("/api/v1/events", content=b"{bad", headers={"Content-Type": "application/json"}).status_code == 400
+    # 请求体 >16KB -> 413
+    big = {"name": "visit", "padding": "x" * 20000}
+    assert client.post("/api/v1/events", content=json.dumps(big).encode(), headers={"Content-Type": "application/json"}).status_code == 413
+
+
+def test_event_whitelist_legacy_mapping_and_ignored(client):
+    # 旧事件名映射到新漏斗事件
+    r = _events(client, {"name": "web_open", "client_id": "anon_0123456789abcdef", "path": "/upload"})
+    assert r.status_code == 202 and r.json() == {"ok": True}
+    r = _events(client, {"event": "upload", "props": {"file_type": "pdf", "size_kb": 12, "job_id": "j", "filename": "secret.pdf"}})
+    assert r.status_code == 202
+    # 未知事件 & 客户端伪造服务端权威事件 -> 202 ignored 不落库
+    for payload in (
+        {"name": "unknown_event_xyz"},
+        {"name": "upload_success"},
+        {"name": "report_done"},
+        {"name": "unlock"},
+        {"name": "redeem_success"},
+    ):
+        r = _events(client, payload)
+        assert r.status_code == 202
+        assert r.json().get("ignored") is True
+    rows = _db_rows()
+    names = [r.name for r in rows]
+    assert names == ["visit", "upload_start"]
+    assert rows[0].anon_id == "anon_0123456789abcdef"
+    assert rows[0].page_path == "/upload"
+    assert rows[1].props == {"file_type": "pdf", "size_kb": 12}
+
+
+def test_event_privacy_normalization(client):
+    payload = {
+        "name": "visit",
+        "anon_id": "anon_0123456789abcdef",
+        "session_id": "sess_0123456789abcdef",
+        "page_path": "/report/abc?token=SECRET#frag",
+        "referrer": "https://Example.COM/some/path?token=abc#x",
+        "utm_source": "xiaohongshu",
+        "utm_medium": "note",
+        "utm_campaign": "camp_1",
+        "utm_term": "bad value!",
+        "utm_content": "CG-ABCDEFGHIJKLMNOPQRSTUVWX",
+        "props": {
+            "scenario": "rental",
+            "file_type": "pdf",
+            "size_kb": 12.5,
+            "mock": True,
+            "channel": "wx",
+            "filename": "secret.pdf",
+            "job_id": "abc",
+            "user_id": "u1",
+            "token": "tok",
+            "content": "contract text",
+        },
+        "source": "server",  # 客户端伪造来源必须被忽略
+    }
+    r = _events(client, payload, headers={"Origin": "http://localhost:5173"})
+    assert r.status_code == 202
+    row = _db_rows()[-1]
+    assert row.source == "web"
+    assert row.page_path == "/report/abc"
+    assert row.referrer == "https://example.com"
+    assert row.utm_source == "xiaohongshu"
+    assert row.utm_term is None and row.utm_content is None
+    assert row.props == {
+        "scenario": "rental", "file_type": "pdf", "size_kb": 12, "mock": True, "channel": "wx",
+    }
+    assert row.user_id is None and row.job_id is None
+    # 路径/参数中敏感片段一律置空
+    r = _events(client, {"name": "visit", "page_path": "/x?job_id=123", "utm_source": "CG-ABCDEFGHIJKLMNOPQRSTUV"})
+    assert r.status_code == 202
+    row = _db_rows()[-1]
+    assert row.page_path == "/x"
+    assert row.utm_source is None
+    # 非法 anon_id 置空
+    _events(client, {"name": "visit", "anon_id": "short", "client_id": "bad id"})
+    assert _db_rows()[-1].anon_id is None
+
+
+def test_source_derivation_and_spoof(client):
+    _events(client, {"name": "visit", "source": "web"}, headers={"Origin": "chrome-extension://abcdefghijklmnop"})
+    assert _db_rows()[-1].source == "extension"
+    _events(client, {"name": "visit"}, headers={"X-CG-Client": "miniprogram"})
+    assert _db_rows()[-1].source == "miniprogram"
+    # 带 Origin 时忽略 X-CG-Client
+    _events(client, {"name": "visit"}, headers={"Origin": "http://localhost:5173", "X-CG-Client": "miniprogram"})
+    assert _db_rows()[-1].source == "web"
+    _events(client, {"name": "visit"}, headers={"Origin": "https://evil.example"})
+    assert _db_rows()[-1].source == "unknown"
+    _events(client, {"name": "visit"})
+    assert _db_rows()[-1].source == "unknown"
+
+
+def test_event_id_dedup(client):
+    p = {"name": "visit", "event_id": "evt_0123456789abcdef"}
+    assert _events(client, p).status_code == 202
+    assert _events(client, p).status_code == 202
+    assert len(_db_rows()) == 1
+
+
+def test_event_job_association_ownership_and_legacy_auth(client, rental_payload):
+    # 匿名任务：无 token 可凭 job_id 关联，但只存 track_id
+    created = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload)},
+    ).json()
+    job_id = created["job_id"]
+    track_id = created["track_id"]
+    assert track_id and track_id != job_id and len(track_id) == 32
+    _events(client, {"name": "visit", "job_id": job_id})
+    row = _db_rows()[-1]
+    assert row.job_id is None and row.job_ref == track_id
+
+    # 有主任务：无 token / 错 token / 非本人不关联，且不返回 403/401
+    pair = client.post("/api/v1/auth/pair-code").json()
+    owner_token = pair["token"]
+    owned = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": json.dumps(rental_payload)},
+        headers={"Authorization": f"Bearer {owner_token}"},
+    ).json()
+    _events(client, {"name": "visit", "job_id": owned["job_id"]})
+    assert _db_rows()[-1].job_ref is None
+    _events(client, {"name": "visit", "job_id": owned["job_id"]}, headers={"Authorization": "Bearer wrong"})
+    assert _db_rows()[-1].job_ref is None
+    _events(client, {"name": "visit", "track_id": owned["track_id"]})
+    assert _db_rows()[-1].job_ref is None
+    _events(client, {"name": "visit", "track_id": owned["track_id"]}, headers={"Authorization": f"Bearer {owner_token}"})
+    assert _db_rows()[-1].job_ref == owned["track_id"]
+
+
+def test_server_authoritative_events_once_each(client, settings_env):
+    job = _make_job(client)
+    rows = [r for r in _db_rows() if r.job_ref == job["track_id"]]
+    names = [r.name for r in rows]
+    assert "upload_success" in names and "report_done" in names
+    assert names.count("upload_success") == 1
+    assert names.count("report_done") == 1
+    for r in rows:
+        assert r.event_id == f"srv:{r.name}:{job['track_id']}"
+        assert r.user_id is None and r.job_id is None
+        assert r.source in {"web", "unknown", "server"}
+    # GET job 返回 track_id 且稳定
+    got = client.get(f"/api/v1/jobs/{job['job_id']}").json()
+    assert got["track_id"] == job["track_id"]
+    # 解锁（mock pay）只记录一次 unlock
+    client.post(f"/api/v1/jobs/{job['job_id']}/mock-pay")
+    client.post(f"/api/v1/jobs/{job['job_id']}/mock-pay")
+    unlocks = [r for r in _db_rows() if r.name == "unlock" and r.job_ref == job["track_id"]]
+    assert len(unlocks) == 1
+
+
+def test_redeem_unlock_event(client, settings_env):
+    job = _make_job(client)
+    code = client.post(
+        "/api/v1/admin/redeem-codes",
+        json={"count": 1},
+        headers={"X-Admin-Token": "test-admin"},
+    ).json()["codes"][0]
+    assert client.post(f"/api/v1/jobs/{job['job_id']}/redeem", json={"code": code}).status_code == 200
+    unlocks = [r for r in _db_rows() if r.name == "unlock" and r.job_ref == job["track_id"]]
+    assert len(unlocks) == 1
+    assert all(r.user_id is None for r in _db_rows())
+
+
+def test_events_rate_limit(client, monkeypatch):
+    from app import main as main_mod
+
+    monkeypatch.setitem(main_mod._RATE_LIMITS, "events", (2, 60.0))
+    assert _events(client, {"name": "visit"}).status_code == 202
+    assert _events(client, {"name": "visit"}).status_code == 202
+    assert _events(client, {"name": "visit"}).status_code == 429
+
+
+# ── 迁移与清理 ──
+
+
+def test_migration_from_m1_schema_backfills_and_scrubs_once(tmp_path):
+    from sqlalchemy import create_engine
+
+    from app import db
+
+    old_url = f"sqlite+pysqlite:///{tmp_path / 'old.db'}"
+    engine = create_engine(old_url)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE jobs (id VARCHAR(32) PRIMARY KEY, user_id VARCHAR(64) DEFAULT '', "
+            "source VARCHAR(12) DEFAULT 'file', filename VARCHAR(255) DEFAULT '', "
+            "mime VARCHAR(100) DEFAULT '', file_path TEXT DEFAULT '', file_size INTEGER DEFAULT 0, "
+            "payload JSON, scenario VARCHAR(20) DEFAULT 'auto', status VARCHAR(20) DEFAULT 'queued', "
+            "stage VARCHAR(30) DEFAULT 'queued', progress INTEGER DEFAULT 0, error TEXT, "
+            "engine_mode VARCHAR(30), degrade_reason VARCHAR(120), delete_token VARCHAR(64) DEFAULT '', "
+            "page_count INTEGER DEFAULT 0, revision INTEGER DEFAULT 0 NOT NULL, "
+            "created_at DATETIME, started_at DATETIME, finished_at DATETIME, expires_at DATETIME)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(40), "
+            "user_id VARCHAR(64), job_id VARCHAR(32), utm_source VARCHAR(80), utm_medium VARCHAR(80), "
+            "utm_campaign VARCHAR(120), props JSON, created_at DATETIME)"
+        ))
+        conn.execute(text("INSERT INTO jobs (id, created_at) VALUES ('j1', '2026-01-01 00:00:00')"))
+        conn.execute(text(
+            "INSERT INTO events (name, user_id, job_id, utm_source, props, created_at) "
+            "VALUES ('upload', 'u-secret', 'j-secret', 'src', '{\"filename\":\"x.pdf\"}', '2026-01-01 00:00:00')"
+        ))
+    engine.dispose()
+
+    db.init_db(old_url)
+    inspector = inspect(db.get_engine())
+    event_cols = {c["name"] for c in inspector.get_columns("events")}
+    assert {"event_id", "source", "anon_id", "session_id", "job_ref", "occurred_at", "page_path", "referrer", "utm_term", "utm_content"} <= event_cols
+    job_cols = {c["name"] for c in inspector.get_columns("jobs")}
+    assert {"analytics_id", "anon_id", "session_id"} <= job_cols
+    from app.models import Event, Job
+
+    with db.get_session_factory()() as session:
+        job = session.get(Job, "j1")
+        assert job.analytics_id and len(job.analytics_id) == 32
+        first_track = job.analytics_id
+        old_event = session.query(Event).first()
+        assert old_event.name == "upload"
+        assert old_event.props == {}
+        assert old_event.user_id is None and old_event.job_id is None and old_event.utm_source is None
+        # 写入 M2 新事件后再 init_db（幂等），新事件不得被历史清理误删
+        session.add(Event(name="visit", event_id="evt_m2_after_migrate", anon_id="anon_0123456789abcdef", props={"scenario": "rental"}))
+        session.commit()
+    db.init_db(old_url)
+    with db.get_session_factory()() as session:
+        assert session.get(Job, "j1").analytics_id == first_track
+        new_event = session.query(Event).filter(Event.event_id == "evt_m2_after_migrate").one()
+        assert new_event.props == {"scenario": "rental"}
+        assert new_event.anon_id == "anon_0123456789abcdef"
+
+
+def test_event_cleanup_180d_boundary_idempotent_and_isolated(client, settings_env, rental_payload):
+    from app import db
+    from app.models import Event, Job, utcnow
+    from app.services.analytics import cleanup_expired_events
+
+    now = utcnow()
+    old_id = _insert_event(name="visit", anon_id="anon_old_0123456789", created_at=now - dt.timedelta(days=181), event_id="evt_old_00000001")
+    _insert_event(name="visit", anon_id="anon_new_0123456789", created_at=now - dt.timedelta(days=179), event_id="evt_new_00000001")
+    removed = cleanup_expired_events(settings_env)
+    assert removed == 1
+    with db.get_session_factory()() as session:
+        assert session.get(Event, old_id) is None
+        assert session.query(Event).filter(Event.event_id == "evt_new_00000001").count() == 1
+    assert cleanup_expired_events(settings_env) == 0  # 幂等
+    # 隔离：清理事件不影响过期任务清理路径，任务仍按 retention_days 处理
+    job = _make_job(client)
+    assert client.get(f"/api/v1/jobs/{job['job_id']}").status_code == 200
+
+
+# ── 管理员查询 ──
+
+
+def _seed_funnel(now: dt.datetime | None = None):
+    now = now or dt.datetime(2026, 12, 20, 12, 0, 0)
+    # u1: 完整漏斗 visit -> upload_start -> upload_success -> report_done -> paywall_view -> unlock
+    # u2: visit -> upload_start -> upload_success -> report_done
+    # u3..u6: 仅 visit（4 人）
+    for i, steps in enumerate(
+        (
+            ["visit", "upload_start", "upload_success", "report_done", "paywall_view", "unlock"],
+            ["visit", "upload_start", "upload_success", "report_done"],
+            ["visit"], ["visit"], ["visit"], ["visit"],
+        ),
+        start=1,
+    ):
+        for j, name in enumerate(steps):
+            _insert_event(
+                name=name,
+                anon_id=f"anon_u{i}_0123456789ab",
+                created_at=now - dt.timedelta(hours=6) + dt.timedelta(minutes=j * 5),
+                event_id=f"evt_u{i}_{j}_000001",
+                utm_source="xiaohongshu" if i <= 2 else "direct",
+            )
+
+
+def test_admin_funnel_and_summary(client, settings_env):
+    _seed_funnel()
+    headers = {"X-Admin-Token": "test-admin"}
+    r = client.get("/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&window_days=7&daily=1", headers=headers)
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["min_cohort_size"] == 5
+    assert [s["step"] for s in data["steps"]] == [
+        "visit", "upload_start", "upload_success", "report_done", "paywall_view", "unlock",
+    ]
+    counts = {s["step"]: s["users"] for s in data["steps"]}
+    assert counts == {
+        "visit": 6, "upload_start": 2, "upload_success": 2,
+        "report_done": 2, "paywall_view": 1, "unlock": 1,
+    }
+    assert data["steps"][1]["conversion_from_visit"] == round(2 / 6, 6)
+    assert data["steps"][4]["conversion_from_prev"] == 0.5
+    assert data["daily"][0]["date"] == "2026-12-20"
+    assert data["daily"][0]["visit_users"] == 6
+
+    # 过滤 utm_source=xiaohongshu -> 仅 u1,u2；样本 < 5 时按默认 K 抑制
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
+        headers=headers,
+    )
+    assert r.status_code == 200
+    assert r.json()["steps"][0]["users"] is None  # 2 < K=5 抑制
+    saved_k = settings_env.analytics_min_cohort_size
+    settings_env.analytics_min_cohort_size = 0
+    try:
+        r = client.get(
+            "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
+            headers=headers,
+        )
+        assert r.json()["steps"][0]["users"] == 2
+    finally:
+        settings_env.analytics_min_cohort_size = saved_k
+
+    # 窗口过短：0 天不允许；window_days=1 仍命中（都在同日）
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&window_days=1",
+        headers=headers,
+    )
+    assert r.json()["steps"][5]["users"] == 1
+
+    r = client.get("/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20", headers=headers)
+    assert r.status_code == 200
+    summary = r.json()
+    assert summary["total_events"] == 14
+    assert summary["unique_users"] == 6
+    assert summary["by_name"]["visit"]["users"] == 6
+    assert summary["by_name"]["unlock"]["users"] is None  # 1 < K=5 抑制
+    assert summary["by_name"]["unlock"]["suppressed"] is True
+    assert summary["suppressed_cells"] >= 1
+    assert "anon_u1_0123456789ab" not in json.dumps(summary)
+
+
+def test_admin_small_cohort_suppression(client, settings_env):
+    _seed_funnel()
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    assert data["steps"][0]["users"] is None  # 2 < 5 -> 抑制
+    assert all(s["users"] is None for s in data["steps"])
+    assert data["suppressed_visit_users"] == 2
+    assert data["suppressed_cells"] == 6
+
+
+def test_admin_auth_rate_limit_and_query_validation(client, settings_env, monkeypatch):
+    from app import main as main_mod
+
+    # 未配置 admin token -> 503
+    monkeypatch.setattr(settings_env, "admin_token", "")
+    assert client.get("/api/v1/admin/analytics/funnel", headers={"X-Admin-Token": "x"}).status_code == 503
+    monkeypatch.setattr(settings_env, "admin_token", "test-admin")
+    assert client.get("/api/v1/admin/analytics/funnel").status_code == 401
+    assert client.get("/api/v1/admin/analytics/funnel", headers={"X-Admin-Token": "wrong"}).status_code == 401
+    # 日期校验
+    h = {"X-Admin-Token": "test-admin"}
+    assert client.get("/api/v1/admin/analytics/funnel?date_from=2026-13-01", headers=h).status_code == 400
+    assert client.get("/api/v1/admin/analytics/funnel?date_from=2026-12-31&date_to=2026-12-01", headers=h).status_code == 400
+    assert client.get("/api/v1/admin/analytics/funnel?date_from=2026-01-01&date_to=2026-12-31", headers=h).status_code == 400
+    assert client.get("/api/v1/admin/analytics/funnel?window_days=0", headers=h).status_code == 400
+    assert client.get("/api/v1/admin/analytics/funnel?source=spoof", headers=h).status_code == 400
+    # 管理端限流
+    main_mod._RATE_HITS.clear()
+    monkeypatch.setitem(main_mod._RATE_LIMITS, "admin", (2, 60.0))
+    assert client.get("/api/v1/admin/analytics/summary", headers=h).status_code == 200
+    assert client.get("/api/v1/admin/analytics/summary", headers=h).status_code == 200
+    assert client.get("/api/v1/admin/analytics/summary", headers=h).status_code == 429
+
+
+def test_cors_preflight_for_events_headers(client):
+    r = client.options(
+        "/api/v1/events",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-cg-anon-id,x-cg-session-id,authorization",
+        },
+    )
+    assert r.status_code in {200, 204}
+    allow_headers = (r.headers.get("access-control-allow-headers") or "").lower()
+    for header in ("content-type", "x-cg-anon-id", "x-cg-session-id", "authorization"):
+        assert header in allow_headers
+    # DELETE 任务预检允许
+    r = client.options(
+        "/api/v1/jobs/abc",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "DELETE",
+            "Access-Control-Request-Headers": "authorization",
+        },
+    )
+    assert r.status_code in {200, 204}
+    assert "DELETE" in (r.headers.get("access-control-allow-methods") or "")
+
+
+def test_config_range_validation(settings_env, monkeypatch):
+    from app.config import _analytics_config_problems
+
+    assert _analytics_config_problems(settings_env) == []
+    settings_env.analytics_min_cohort_size = 5
+    settings_env.events_max_body_bytes = 100  # 越界
+    problems = _analytics_config_problems(settings_env)
+    assert any("EVENTS_MAX_BODY_BYTES" in p for p in problems)
+
+
+def test_event_error_isolation(client, settings_env, monkeypatch):
+    """埋点写入异常不得影响主业务（建任务仍成功）。"""
+    from app.services import analytics as analytics_service
+
+    calls = {"n": 0}
+
+    def boom(*args, **kwargs):
+        calls["n"] += 1
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(analytics_service, "store_event_isolated", boom)
+    job = _make_job(client)
+    assert job["job_id"] and job["track_id"]
+    assert calls["n"] >= 1

@@ -82,6 +82,16 @@ class Settings(BaseSettings):
     # export 与 delete 合计 60 次/小时/IP 共用同一桶
     rate_limit_export_delete_per_hour: int = 60
     rate_limit_events_per_minute: int = 120
+    rate_limit_admin_per_minute: int = 60
+
+    # M2 埋点留存/查询/协议配置
+    event_retention_days: int = 180
+    audit_retention_days: int = 180
+    analytics_min_cohort_size: int = 5
+    analytics_funnel_window_days: int = 7
+    analytics_anon_rotate_days: int = 180
+    events_max_body_bytes: int = 16384
+    event_cleanup_batch_size: int = 500
 
     # 微信小程序登录：未配置 WX_APPID/WX_SECRET 时，仅显式开启 DEV_AUTH_ENABLED 才允许 dev 回落
     wx_appid: str = ""
@@ -144,6 +154,26 @@ def _production_violations(settings: Settings) -> list[str]:
     db_url = (settings.database_url or "").strip().lower()
     if not db_url.startswith("postgresql"):
         problems.append("DATABASE_URL 在 production 下必须使用 PostgreSQL（禁止 SQLite）")
+    problems.extend(_analytics_config_problems(settings))
+    return problems
+
+
+def _analytics_config_problems(settings: Settings) -> list[str]:
+    """M2 埋点配置范围校验（返回原因，不含任何敏感值）。"""
+    checks = [
+        ("RATE_LIMIT_ADMIN_PER_MINUTE", settings.rate_limit_admin_per_minute, 1, 1000),
+        ("EVENT_RETENTION_DAYS", settings.event_retention_days, 1, 3650),
+        ("AUDIT_RETENTION_DAYS", settings.audit_retention_days, 1, 3650),
+        ("ANALYTICS_MIN_COHORT_SIZE", settings.analytics_min_cohort_size, 0, 1000),
+        ("ANALYTICS_FUNNEL_WINDOW_DAYS", settings.analytics_funnel_window_days, 1, 30),
+        ("ANALYTICS_ANON_ROTATE_DAYS", settings.analytics_anon_rotate_days, 1, 3650),
+        ("EVENTS_MAX_BODY_BYTES", settings.events_max_body_bytes, 1024, 65536),
+        ("EVENT_CLEANUP_BATCH_SIZE", settings.event_cleanup_batch_size, 1, 5000),
+    ]
+    problems: list[str] = []
+    for name, value, low, high in checks:
+        if not isinstance(value, int) or value < low or value > high:
+            problems.append(f"{name} 超出允许范围 {low}..{high}")
     return problems
 
 
@@ -175,6 +205,8 @@ def _production_warnings(settings: Settings) -> list[str]:
         warnings.append("WX_APPID/WX_SECRET 未配置，微信登录将不可用")
     if not (settings.llm_api_key or "").strip():
         warnings.append("LLM_API_KEY 未配置，模型补充审查不可用（仅规则引擎模式）")
+    if settings.analytics_min_cohort_size <= 0:
+        warnings.append("ANALYTICS_MIN_COHORT_SIZE 未开启，埋点查询可能暴露小样本")
     return warnings
 
 

@@ -76,6 +76,13 @@ class Job(Base):
     degrade_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
     delete_token: Mapped[str] = mapped_column(String(64), default=new_delete_token)
+    # M2 埋点：随机 128bit track_id（对外暴露的非机密任务关联键，绝不等同 job_id/鉴权）
+    analytics_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, default=lambda: secrets.token_hex(16), index=True
+    )
+    # 匿名统计标识（客户端随机生成，180 天轮换；不存 IP/user_id）
+    anon_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     page_count: Mapped[int] = mapped_column(Integer, default=0)
     # 追加上传/重跑的版本号：条件更新防止并发覆盖旧结果
     revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -150,16 +157,28 @@ class PairingCode(Base):
 
 
 class Event(Base):
-    """渠道与转化埋点（不存合同原文、不存 IP）。"""
+    """渠道与转化埋点（不存合同原文、IP、原始 job_id 或 user_id；M2 统一事件协议）。"""
 
     __tablename__ = "events"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(40), index=True)
+    # 历史列：M2 起新事件一律写入 NULL（保留列以兼容旧库/M1 代码）
     user_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     job_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     utm_source: Mapped[str | None] = mapped_column(String(80), nullable=True)
     utm_medium: Mapped[str | None] = mapped_column(String(80), nullable=True)
     utm_campaign: Mapped[str | None] = mapped_column(String(120), nullable=True)
     props: Mapped[dict] = mapped_column(JSON, default=dict)
+    # M2 新增（全部可空）：幂等事件 ID、服务端推导来源、匿名标识、任务关联键等
+    event_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
+    source: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    anon_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    job_ref: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    occurred_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    page_path: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    referrer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    utm_term: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    utm_content: Mapped[str | None] = mapped_column(String(120), nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow, index=True)

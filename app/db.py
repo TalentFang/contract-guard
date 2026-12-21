@@ -143,6 +143,137 @@ def _run_light_migrations(engine: Engine) -> None:
         )
         conn.execute(delete(PairingCode).where(func.length(PairingCode.code) != 32))
 
+    _run_analytics_migrations(engine)
+
+
+def _add_column(engine: Engine, table: str, column: str, ddl: str) -> None:
+    """幂等补列（SQLite/PostgreSQL 通用）；并发补列失败时确认列已存在即视为成功。"""
+    inspector = inspect(engine)
+    if not inspector.has_table(table):
+        return
+    if column in {c["name"] for c in inspector.get_columns(table)}:
+        return
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+    except (OperationalError, ProgrammingError):
+        fresh = {c["name"] for c in inspect(engine).get_columns(table)}
+        if column not in fresh:
+            raise
+
+
+def _create_index(engine: Engine, sql: str) -> None:
+    """幂等建索引（SQLite/PostgreSQL 均支持 IF NOT EXISTS）。"""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(sql))
+    except (OperationalError, ProgrammingError):
+        # 多进程并发建索引/索引已存在：重新查询确认后忽略
+        name = sql.split("INDEX IF NOT EXISTS", 1)[1].strip().split()[0]
+        if not any(ix.get("name") == name for ix in inspect(engine).get_indexes(
+            sql.split(" ON ", 1)[1].split("(", 1)[0].strip()
+        )):
+            raise
+
+
+def _run_analytics_migrations(engine: Engine) -> None:
+    """M2 埋点迁移：可空新列、索引、Job.analytics_id 回填、历史事件最小化（仅一次）。
+
+    仅新增可空列/索引，M1 代码可在迁移后的库上继续运行；历史 Event 清理不可逆，
+    用 schema_migrations 标记确保重复启动不会误删 M2 新事件。
+    """
+    try:
+        inspector = inspect(engine)
+        if not (inspector.has_table("jobs") and inspector.has_table("events")):
+            return
+    except Exception:  # noqa: BLE001 —— 非标准/测试替身引擎或表未就绪时跳过
+        return
+    # 1) 新列（全部可空，带默认值仅限非敏感空值）
+    event_columns = [
+        ("event_id", "VARCHAR(64)"),
+        ("source", "VARCHAR(16)"),
+        ("anon_id", "VARCHAR(64)"),
+        ("session_id", "VARCHAR(64)"),
+        ("job_ref", "VARCHAR(32)"),
+        ("occurred_at", "TIMESTAMP" if engine.dialect.name == "postgresql" else "DATETIME"),
+        ("page_path", "VARCHAR(200)"),
+        ("referrer", "VARCHAR(255)"),
+        ("utm_term", "VARCHAR(120)"),
+        ("utm_content", "VARCHAR(120)"),
+    ]
+    for column, ddl in event_columns:
+        _add_column(engine, "events", column, ddl)
+    job_columns = [
+        ("analytics_id", "VARCHAR(32)"),
+        ("anon_id", "VARCHAR(64)"),
+        ("session_id", "VARCHAR(64)"),
+    ]
+    for column, ddl in job_columns:
+        _add_column(engine, "jobs", column, ddl)
+
+    # 2) 索引
+    for sql in (
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_events_event_id ON events (event_id)",
+        "CREATE INDEX IF NOT EXISTS ix_events_source ON events (source)",
+        "CREATE INDEX IF NOT EXISTS ix_events_job_ref ON events (job_ref)",
+        "CREATE INDEX IF NOT EXISTS ix_events_created_at ON events (created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_events_anon_name_created_at ON events (anon_id, name, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_events_anon_created_at ON events (anon_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_events_name_created_at ON events (name, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_events_source_created_at ON events (source, created_at)",
+    ):
+        _create_index(engine, sql)
+
+    # 3) 回填 Job.analytics_id（随机 128bit，冲突重试，幂等；用原生 SQL 兼容旧表缺列）
+    import secrets as _secrets
+
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text("SELECT id FROM jobs WHERE analytics_id IS NULL")
+        ).fetchall()
+        for (job_id,) in rows:
+            for _ in range(5):
+                candidate = _secrets.token_hex(16)
+                exists = conn.execute(
+                    text("SELECT 1 FROM jobs WHERE analytics_id = :candidate"),
+                    {"candidate": candidate},
+                ).first()
+                if exists is None:
+                    conn.execute(
+                        text("UPDATE jobs SET analytics_id = :candidate WHERE id = :id"),
+                        {"candidate": candidate, "id": job_id},
+                    )
+                    break
+    _create_index(
+        engine, "CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_analytics_id ON jobs (analytics_id)"
+    )
+
+    # 4) 历史 Event 最小化：仅执行一次（标记表幂等）
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "name VARCHAR(128) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"
+            )
+        )
+    marker = "m2_analytics_events_scrub"
+    with engine.begin() as conn:
+        applied = conn.execute(
+            text("SELECT 1 FROM schema_migrations WHERE name = :name"), {"name": marker}
+        ).first()
+        if applied is None:
+            # 不可逆：清空历史 props/utm/user_id/job_id，仅保留 name/created_at/id
+            conn.execute(
+                text(
+                    "UPDATE events SET props = '{}', user_id = NULL, job_id = NULL, "
+                    "utm_source = NULL, utm_medium = NULL, utm_campaign = NULL"
+                )
+            )
+            conn.execute(
+                text("INSERT INTO schema_migrations (name, applied_at) VALUES (:name, :at)"),
+                {"name": marker, "at": dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)},
+            )
+
 
 def init_db(url: str | None = None) -> None:
     """建表 + 轻量补列迁移（MVP 阶段不引入 Alembic）。"""

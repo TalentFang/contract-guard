@@ -344,11 +344,18 @@ def test_event_does_not_store_job_id(client, settings_env, rental_payload):
     with db.get_session_factory()() as session:
         row = session.query(Event).order_by(Event.id.desc()).first()
         assert row is not None
+        # M2：原始 job_id 永不落库；匿名任务允许关联到随机 track_id（job_ref）
         assert row.job_id is None
-        assert row.props == {"ok": True}
-    # 不存在的 job_id 直接拒绝；合法匿名 job_id 仅校验存在，不落库
+        assert row.user_id is None
+        assert row.props == {}  # 未列入白名单的 props 键被丢弃
+        assert row.job_ref is not None and row.job_ref != job_id
+    # M2：不存在的 job_id 不再 400（避免枚举），降级为匿名事件且无关联
     bad = client.post("/api/v1/events", json={"name": "unlock_click", "job_id": "0" * 32})
-    assert bad.status_code == 400
+    assert bad.status_code == 202
+    with db.get_session_factory()() as session:
+        latest = session.query(Event).order_by(Event.id.desc()).first()
+        assert latest.job_ref is None
+        assert latest.job_id is None
 
 
 # ── P1-1 上传 magic bytes + 图片像素上限 ────────────────────────────────

@@ -485,6 +485,15 @@ def process_job(
                 existing.findings = findings
                 existing.summary = summary
             session.commit()
+            # 服务端权威事件 report_done（幂等，失败不影响主流程）
+            try:
+                from .analytics import record_server_event
+
+                record_server_event(session, session.get(Job, job_id), "report_done")
+                session.commit()
+            except Exception:  # noqa: BLE001
+                session.rollback()
+                logger.warning("report_done event skipped", exc_info=False)
             logger.info(
                 "done: clauses=%s findings=%s engine=%s",
                 len(clauses), len(findings), engine_mode,
@@ -525,3 +534,10 @@ def cleanup_expired(settings: Settings | None = None) -> int:
             deleted += 1
         session.commit()
     return deleted
+
+
+def cleanup_events(settings: Settings | None = None) -> int:
+    """与过期任务清理协同：清理超过 EVENT_RETENTION_DAYS 的事件（幂等分批）。"""
+    from .analytics import cleanup_expired_events
+
+    return cleanup_expired_events(settings)
