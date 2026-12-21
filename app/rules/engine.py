@@ -218,6 +218,17 @@ _Z13_LEGAL_RE = re.compile(r"(?:LPR|贷款市场报价利率|全国银行间同�
 _Z13_FEE_TOPIC_RE = re.compile(
     r"逾期|拖欠|迟延|延迟|欠租|欠缴|未按期|未按时|滞纳金|滞纳费|违约金|罚息|逾期利息|逾期付款|违约利率|超期"
 )
+_Z13_OVERDUE_TOPIC_RE = re.compile(r"逾期|拖欠|迟延|延迟|欠租|欠缴|未按期|未按时|超期")
+_Z13_STRONG_FEE_TERM_RE = re.compile(r"滞纳金|滞纳费|罚息|逾期利息|逾期付款|逾期违约金|违约利率")
+_Z13_BARE_VIOLATION_RE = re.compile(r"违约金")
+_Z13_NON_OVERDUE_TERMINATION_RE = re.compile(
+    r"提前(?:解除|解约|退租)|解除合同|提前退租|解约|退租"
+)
+_Z13_RECURRING_BARE_FEE_RE = re.compile(
+    r"(?:每|按|以|/)?\s*(?:逾期)?\s*(?:一|1)?\s*(?:个)?\s*(?:日|天|月|年)\s*"
+    r"(?:[0-9]+(?:\.[0-9]+)?|[零一二三四五六七八九十百千万点两]+)\s*"
+    r"(?:%|‰|千分之|百分之|万分之)"
+)
 _Z13_NON_FEE_PRICE_RE = re.compile(
     r"押金|物业|管理费|上涨|涨幅|服务费|停车费|水电费|保证金"
 )
@@ -225,16 +236,34 @@ _Z13_CAP_RE = re.compile(
     r"(?:累计|合计|总额|最多|最高|上限|封顶|不超过|至多)[^。，,；;]{0,12}?"
     r"([0-9]+(?:\.[0-9]+)?|[零一二三四五六七八九十百千万点两]+)\s*元"
 )
+_Z13_CAP_PERCENT_RE = re.compile(
+    r"(?:(?P<cap_period>(?:每|按)?\s*(?:日|天|月|年)))?"
+    r"[^。，,；;]{0,6}?(?:累计|合计|总额|最多|最高|上限|封顶|不超过|至多)[^。，,；;]{0,14}?"
+    r"(?:(?:月租金|每月租金|月租|欠款|欠付租金|租金|房租)[^。，,；;0-9]{0,6})?"
+    r"(?P<num>[0-9]+(?:\.[0-9]+)?|[零一二三四五六七八九十百千万点两]+)\s*(?P<unit>%|‰)"
+)
 _Z13_UNCAPPED_RE = re.compile(r"无上限|不设上限|不封顶|上不封顶|无封顶")
 _Z13_CAUSE_EXEMPT_RE = re.compile(
-    r"(?:因|由于)?(?:不可抗力|出租方|甲方|银行系统)(?:原因|故障|系统)?"
-    r"[^。，,；;]{0,12}(?:导致|造成|致|引起)?[^。，,；;]{0,8}(?:逾期|迟延|延迟)"
+    r"(?:"
+    r"(?:因|由于)(?:不可抗力|出租方|甲方|银行系统)(?:原因|故障|系统)?"
+    r"[^。，,；;]{0,12}?(?:导致|造成|致|引起)?[^。，,；;]{0,8}?(?:逾期|迟延|延迟)"
+    r"|"
+    r"(?:不可抗力|出租方|甲方|银行系统)(?:原因|故障|系统)?"
+    r"[^。，,；;]{0,12}?(?:导致|造成|致|引起)[^。，,；;]{0,8}?(?:逾期|迟延|延迟)"
+    r")"
 )
 _Z13_TERMINATION_EXEMPT_RE = re.compile(
     r"(?:依法|合同)?解除[^。]{0,12}(?:后)?[^。]{0,12}(?:不再|无需|不)[^。]{0,12}(?:计收|收取|支付|计算)"
 )
 _Z13_FIXED_FEE_VERB_RE = re.compile(r"加收|收取|计收|计算|支付|罚|滞纳金|违约金|罚息|滞纳费")
-_Z13_CAUSE_BREAK_RE = re.compile(r"但|另|其余|其余逾期|其中|部分|除|超期后|超过.{0,4}(?:日|天|月|年)")
+_Z13_CAUSE_BREAK_RE = re.compile(
+    r"但|另|其余|其余逾期|其中|部分|除|超期后|超过.{0,4}(?:日|天|月|年)|[；;]"
+    r"|(?:承租人|乙方|甲方|出租方)[^,，。；;]{0,8}?(?:逾期|拖欠|欠租|迟延|延迟)"
+    r"|逾期付款|拖欠租金|欠付租金|欠租|迟延付款|延迟付款"
+)
+_Z13_EXPR_BREAK_RE = re.compile(r"另外|另|以及|同时|并且|或者|和|及|并|或|、")
+_Z13_UPPER_BOUND_BEFORE_RE = re.compile(r"(?:不超过|不高于)[^。，,；;]{0,10}$")
+_Z13_RATE_LEGAL_NEGATION_TOKENS = ("LPR", "贷款市场报价利率", "万分之", "不超过", "不高于")
 _Z13_SEGMENT_SEPARATORS = "，,；;"
 _Z13_RATE_THRESHOLDS = {"day": 0.05, "month": 1.5, "year": 18.0}
 _Z13_FIXED_RATIO_THRESHOLDS = {"day": 0.0005, "month": 0.015, "year": 0.18}
@@ -261,20 +290,56 @@ def _z13_segments(text: str, start: int, end: int) -> tuple[int, int, str, str]:
 def _z13_has_fee_context(text: str, start: int, end: int) -> tuple[bool, int, int, str]:
     """费率/固定额必须与逾期、滞纳金、违约金等费用语境绑定，排除押金/物业费等价格。"""
     seg_l, seg_r, current, prev_text = _z13_segments(text, start, end)
-    if _Z13_FEE_TOPIC_RE.search(current):
+    if _Z13_OVERDUE_TOPIC_RE.search(current) or _Z13_STRONG_FEE_TERM_RE.search(current):
         return True, seg_l, seg_r, current
     if _Z13_NON_FEE_PRICE_RE.search(current):
         return False, seg_l, seg_r, current
-    if _Z13_FEE_TOPIC_RE.search(prev_text):
+    prev_overdue = bool(
+        _Z13_OVERDUE_TOPIC_RE.search(prev_text) or _Z13_STRONG_FEE_TERM_RE.search(prev_text)
+    )
+    if _Z13_BARE_VIOLATION_RE.search(current):
+        # 裸“违约金”必须绑定逾期/欠租等上下文；提前解除、押金转违约金等非逾期
+        # 费用不得仅凭“违约金”三字触发 Z13。日/月直接费率属明确逾期费用写法。
+        if _Z13_NON_OVERDUE_TERMINATION_RE.search(current) or _Z13_NON_OVERDUE_TERMINATION_RE.search(prev_text):
+            return False, seg_l, seg_r, current
+        if prev_overdue:
+            return True, seg_l, seg_r, current
+        if _Z13_RECURRING_BARE_FEE_RE.search(current):
+            return True, seg_l, seg_r, current
+        return False, seg_l, seg_r, current
+    if prev_overdue:
         return True, seg_l, seg_r, current
     return False, seg_l, seg_r, current
 
 
-def _z13_lpr_near(text: str, seg_l: int, seg_r: int, start: int, end: int) -> bool:
-    """仅对当前费率表达式附近（同分句）的 LPR 合法表述豁免，不压同句其它高率。"""
-    window_l = max(seg_l, start - 24)
-    window_r = min(seg_r, end + 24)
-    return bool(_Z13_LEGAL_RE.search(text[window_l:window_r]))
+def _z13_expression_bounds(text: str, seg_l: int, seg_r: int, start: int, end: int) -> tuple[int, int]:
+    """返回当前费率表达式自身的边界；和/另/或等连接词切分同分句中的多表达式。"""
+    left = seg_l
+    for m in _Z13_EXPR_BREAK_RE.finditer(text, seg_l, start):
+        left = m.end()
+    nxt = _Z13_EXPR_BREAK_RE.search(text, end, seg_r)
+    right = nxt.start() if nxt else seg_r
+    return left, right
+
+
+def _z13_lpr_in_expression(text: str, seg_l: int, seg_r: int, start: int, end: int) -> bool:
+    """LPR 合法表述仅豁免所在费率表达式，不压同分句/同句其它高率表达式。"""
+    left, right = _z13_expression_bounds(text, seg_l, seg_r, start, end)
+    return bool(_Z13_LEGAL_RE.search(text[left:right]))
+
+
+def _z13_upper_bound_in_expression(text: str, seg_l: int, start: int) -> bool:
+    """“不超过/不高于”仅豁免其直接修饰的那一个费率表达式。"""
+    left, _ = _z13_expression_bounds(text, seg_l, len(text), start, start)
+    return bool(_Z13_UPPER_BOUND_BEFORE_RE.search(text[left:start]))
+
+
+def _z13_context_negations(rule: Rule) -> list[re.Pattern]:
+    """Z13 的 LPR/万分之/封顶类费率表达由逐表达式判定处理，避免整分句误压高率。"""
+    return [
+        pat for pat in rule.compiled_negations
+        if not any(token in pat.pattern for token in _Z13_RATE_LEGAL_NEGATION_TOKENS)
+    ]
 
 
 def _z13_rate_period(before: str, after: str) -> str | None:
@@ -312,7 +377,9 @@ def _z13_rate_is_high(norm: str, sentence_span: tuple[int, int]) -> bool:
         ctx_ok, seg_l, seg_r, _ = _z13_has_fee_context(text, m.start(), m.end())
         if not ctx_ok:
             continue
-        if _z13_lpr_near(text, seg_l, seg_r, m.start(), m.end()):
+        if _z13_lpr_in_expression(text, seg_l, seg_r, m.start(), m.end()):
+            continue
+        if _z13_upper_bound_in_expression(text, seg_l, m.start()):
             continue
         if m.group("num1") is not None:
             num_text = m.group("num1")
@@ -339,7 +406,9 @@ def _z13_rate_is_high(norm: str, sentence_span: tuple[int, int]) -> bool:
         ctx_ok, seg_l, seg_r, _ = _z13_has_fee_context(text, m.start(), m.end())
         if not ctx_ok:
             continue
-        if _z13_lpr_near(text, seg_l, seg_r, m.start(), m.end()):
+        if _z13_lpr_in_expression(text, seg_l, seg_r, m.start(), m.end()):
+            continue
+        if _z13_upper_bound_in_expression(text, seg_l, m.start()):
             continue
         num = _cn_number(m.group(1))
         if num is not None and num > 0:
@@ -361,7 +430,9 @@ def _z13_rate_is_high(norm: str, sentence_span: tuple[int, int]) -> bool:
                 or not _Z13_FIXED_FEE_VERB_RE.search(m.group(0))
             ):
                 continue
-        if _z13_lpr_near(text, seg_l, seg_r, m.start(), m.end()):
+        if _z13_lpr_in_expression(text, seg_l, seg_r, m.start(), m.end()):
+            continue
+        if _z13_upper_bound_in_expression(text, seg_l, m.start()):
             continue
         amount = _cn_number(m.group("amount"))
         if amount is None or amount <= 0:
@@ -371,12 +442,31 @@ def _z13_rate_is_high(norm: str, sentence_span: tuple[int, int]) -> bool:
             continue
         cap_match = _Z13_CAP_RE.search(text)
         cap_amount = _cn_number(cap_match.group(1)) if cap_match else None
+        pct_cap_match = _Z13_CAP_PERCENT_RE.search(text)
         explicit_uncapped = bool(_Z13_UNCAPPED_RE.search(text))
         if base:
             ratio = amount / base
-            # 有封顶且累计金额相对基数未超过 18% 年化上限时按低额处理。
-            if cap_amount is not None and not explicit_uncapped:
-                if cap_amount / base <= 0.18 + 1e-12:
+            # 有封顶且封顶相对基数未超过对应周期上限时按低额处理。
+            if not explicit_uncapped:
+                if pct_cap_match is not None:
+                    cap_num = _cn_number(pct_cap_match.group("num"))
+                    if cap_num is not None:
+                        cap_ratio = cap_num / 100.0 if pct_cap_match.group("unit") == "%" else cap_num / 1000.0
+                        cap_period_raw = pct_cap_match.group("cap_period") or ""
+                        cap_period = next(
+                            (_Z13_PERIOD_MAP[ch] for ch in cap_period_raw if ch in _Z13_PERIOD_MAP),
+                            None,
+                        )
+                        if cap_period is None:
+                            cap_after = text[pct_cap_match.end():pct_cap_match.end() + 12]
+                            cap_period = _z13_rate_period("", cap_after)
+                        threshold = (
+                            _Z13_FIXED_RATIO_THRESHOLDS[cap_period]
+                            if cap_period in _Z13_FIXED_RATIO_THRESHOLDS else 0.18
+                        )
+                        if cap_ratio <= threshold + 1e-12:
+                            continue
+                elif cap_amount is not None and cap_amount / base <= 0.18 + 1e-12:
                     continue
             if ratio > _Z13_FIXED_RATIO_THRESHOLDS[period] + 1e-12:
                 return True
@@ -386,7 +476,7 @@ def _z13_rate_is_high(norm: str, sentence_span: tuple[int, int]) -> bool:
                 continue
             if amount < 50:
                 continue
-            if cap_match is not None and not explicit_uncapped:
+            if (cap_match is not None or pct_cap_match is not None) and not explicit_uncapped:
                 continue
             if period == "day" and amount >= 50:
                 return True
@@ -437,15 +527,18 @@ def match_rules(
                         if not _z13_rate_is_high(norm, (s, e)):
                             continue
                         if _is_negated(
-                            norm, (s, e), rule.compiled_negations, (m.start(), m.end()),
+                            norm, (s, e), _z13_context_negations(rule), (m.start(), m.end()),
                             scoped=True,
                         ):
                             continue
                         # 条件/责任原因（不可抗力、出租方/银行系统原因）与解除后免责
-                        # 作用于其后的结果分句；仅对 Z13 做受限上下文豁免。
+                        # 仅豁免明确因果连接且仍属同一逾期事件的结果分句。
                         cause = _Z13_CAUSE_EXEMPT_RE.search(norm, s, m.start())
-                        if cause and not _Z13_CAUSE_BREAK_RE.search(norm, cause.start(), m.start()):
-                            continue
+                        if cause:
+                            between = norm[cause.end():m.start()]
+                            extra_clause = sum(between.count(sep) for sep in ",，") > 1
+                            if not extra_clause and not _Z13_CAUSE_BREAK_RE.search(between):
+                                continue
                         if _Z13_TERMINATION_EXEMPT_RE.search(norm, s, e):
                             continue
                     elif _is_negated(

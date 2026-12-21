@@ -437,3 +437,5 @@
 {"case_id": "G02-v22fix-negation-21", "scenario": "general", "text": "用户可自行选择是否续费，不默认勾选自动续费。", "expected_rules": [], "forbidden_rules": [], "type": "negation", "severity_expect": "any", "notes": "QA v2.2/v22 语义变体回归：非默认勾选"}
 {"case_id": "G02-v22fix-negation-22", "scenario": "general", "text": "默认不勾选自动续费，用户可主动选择开通。", "expected_rules": [], "forbidden_rules": [], "type": "negation", "severity_expect": "any", "notes": "QA v2.2/v22 语义变体回归：默认不勾选"}
 {"case_id": "G02-v22fix-negation-23", "scenario": "general", "text": "本产品不得默认勾选自动续费，续费前提醒用户并允许取消。", "expected_rules": [], "forbidden_rules": [], "type": "negation", "severity_expect": "any", "notes": "QA v2.2/v22 语义变体回归：禁止默认勾选"}
+{"case_id": "Z13-v22fix-hard_negative-24", "scenario": "rental", "text": "擅自解约按年租金20%支付违约金。", "expected_rules": [], "forbidden_rules": [], "type": "hard_negative", "severity_expect": "any", "notes": "P1 复审：非逾期解约违约金不得触发 Z13"}
+{"case_id": "Z13-v22fix-hard_negative-25", "scenario": "rental", "text": "按年租金的30%支付违约金。", "expected_rules": [], "forbidden_rules": [], "type": "hard_negative", "severity_expect": "any", "notes": "P1 复审：以年租金为基数的一次性违约金非逾期费率"}

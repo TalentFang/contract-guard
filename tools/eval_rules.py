@@ -111,8 +111,10 @@ def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
     seen_ids: set[str] = set()
     for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
+        if not line:
+            raise EvalDataError(f"{path}:{line_no} 禁止空行")
+        if line.startswith("#"):
+            raise EvalDataError(f"{path}:{line_no} 禁止注释行")
         try:
             item = json.loads(line)
         except json.JSONDecodeError as exc:
@@ -290,14 +292,14 @@ def evaluate(
     min_precision: float = 0.85,
     min_negative_per_rule: int = 1,
     require_all_rules_covered: bool = True,
-    min_rules: int = 60,
+    min_rules: int = 69,
     label: str = "dev",
     holdout_sha256: str | None = None,
     code_sha: str | None = None,
     dirty: bool | None = None,
     require_holdout_coverage: bool = False,
 ) -> dict[str, Any]:
-    """运行评测并返回完整指标 + 阈值判定结果（不直接退出）。"""
+    """运行评测并返回完整指标 + 阈值判定结果（不直接退出；默认 min_rules=69 与冻结规则数一致）。"""
     cases_file = Path(cases_path or DEFAULT_CASES)
     rules_file = Path(rules_path or RULES_PATH)
     rules = load_rules(rules_file)

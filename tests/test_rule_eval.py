@@ -196,6 +196,56 @@ def test_eval_schema_strict_validation(tmp_path):
             evaluate(path)
 
 
+def test_eval_rejects_blank_and_comment_lines(tmp_path):
+    valid = {
+        "case_id": "Z01-jsonl-strict-1",
+        "scenario": "rental",
+        "text": "租赁期满后，乙方押金不予退还。",
+        "expected_rules": ["Z01"],
+        "forbidden_rules": [],
+        "type": "positive",
+        "severity_expect": "high",
+    }
+    valid_line = json.dumps(valid, ensure_ascii=False)
+    for name, content, pattern in [
+        ("blank-middle.jsonl", valid_line + "\n\n" + valid_line + "\n", "禁止空行"),
+        ("blank-whitespace.jsonl", "   \n" + valid_line + "\n", "禁止空行"),
+        ("comment.jsonl", "# comment\n" + valid_line + "\n", "禁止注释行"),
+    ]:
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(EvalDataError, match=pattern):
+            load_cases(path)
+
+
+def test_eval_default_min_rules_is_frozen_69(tmp_path):
+    payload = _rules_payload()
+    payload["rules"] = payload["rules"][:60]
+    rules_path = tmp_path / "rules60.json"
+    rules_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    cases_path = _write_cases(
+        tmp_path / "default-min-rules.jsonl",
+        [{
+            "case_id": "Z01-default-min-rules-1",
+            "scenario": "rental",
+            "text": "租赁期满后，乙方押金不予退还。",
+            "expected_rules": ["Z01"],
+            "forbidden_rules": [],
+            "type": "positive",
+            "severity_expect": "high",
+        }],
+    )
+    result = evaluate(
+        cases_path,
+        rules_path=rules_path,
+        min_negative_per_rule=0,
+        require_all_rules_covered=False,
+    )
+    assert result["thresholds"]["min_rules"] == 69
+    assert result["checks"]["rule_count_ok"] is False
+    assert result["checks"]["passed"] is False
+
+
 def test_precision_and_negative_coverage_are_hard_gates():
     precision_gate = evaluate(DEV_CASES, min_precision=1.01)
     assert precision_gate["checks"]["precision_ok"] is False
