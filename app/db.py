@@ -103,28 +103,31 @@ def _run_light_migrations(engine: Engine) -> None:
     #    PostgreSQL 必须显式 ALTER COLUMN TYPE；SQLite 不强制 VARCHAR 长度，兼容跳过。
     if engine.dialect.name == "postgresql":
         targets = ("redeem_codes", "pairing_codes", "entitlements")
-        inspector = inspect(engine)
-        with engine.begin() as conn:
-            for table in targets:
-                if not inspector.has_table(table):
-                    continue
-                cols = {c["name"]: c for c in inspector.get_columns(table)}
-                col = cols.get("code")
-                if col is None:
-                    continue
-                length = _column_length(col)
-                if length is not None and length >= 64:
-                    continue
-                try:
+        for table in targets:
+            inspector = inspect(engine)
+            if not inspector.has_table(table):
+                continue
+            cols = {c["name"]: c for c in inspector.get_columns(table)}
+            col = cols.get("code")
+            if col is None:
+                continue
+            length = _column_length(col)
+            if length is not None and length >= 64:
+                continue
+            try:
+                # 每张表使用独立事务：单表 ALTER 失败回滚后不会污染后续表/校验查询
+                with engine.begin() as conn:
                     conn.execute(
                         text(f"ALTER TABLE {table} ALTER COLUMN code TYPE VARCHAR(64)")
                     )
-                except (OperationalError, ProgrammingError):
-                    # 多进程并发迁移：再次确认已扩宽则视为成功
-                    fresh = {c["name"]: c for c in inspect(conn).get_columns(table)}
-                    fresh_len = _column_length(fresh.get("code", {}))
-                    if fresh_len is None or fresh_len < 64:
-                        raise
+            except (OperationalError, ProgrammingError):
+                # 多进程并发迁移：事务已回滚，重新用新连接确认列已扩宽则视为成功
+                fresh = {
+                    c["name"]: c for c in inspect(engine).get_columns(table)
+                }
+                fresh_len = _column_length(fresh.get("code", {}))
+                if fresh_len is None or fresh_len < 64:
+                    raise
 
     # 3) 旧短码作废（幂等，SQLite/PostgreSQL 均执行）：
     #    未使用的旧兑换码（新格式为 CG- + 32 hex = 35 字符）置为过期；

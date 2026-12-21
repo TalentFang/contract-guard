@@ -73,6 +73,14 @@ def run_forever(
     validate_runtime_settings(settings)
     settings.ensure_dirs()
     db.init_db()
+    # 启动时立即执行一次过期任务/上传文件清理，避免重启前遗留的过期数据滞留到首个周期
+    if settings.cleanup_interval_seconds > 0:
+        try:
+            removed = cleanup_expired(settings)
+            if removed:
+                logger.info("startup cleanup removed %s expired jobs", removed)
+        except Exception:  # noqa: BLE001 —— 启动清理失败不应让 worker 退出，后续周期会重试
+            logger.exception("startup cleanup failed")
     poll = max(0.2, settings.worker_poll_seconds)
     processed = 0
     last_cleanup = time.monotonic()

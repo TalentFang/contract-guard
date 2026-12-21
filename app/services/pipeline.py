@@ -299,9 +299,12 @@ def _fail(
     message: str,
     settings: Settings | None = None,
 ) -> None:
-    """统一失败落库：记录用户可读错误，清空合同 payload，并刷新过期时间。"""
+    """统一失败落库：记录用户可读错误，清空合同 payload 并删除上传文件，刷新过期时间。"""
     settings = settings or get_settings()
     now = utcnow()
+    job = session.get(Job, job_id)
+    # 仅当失败的是当前 revision 时才清理文件，避免误删追加后的新版本上传
+    paths = _job_paths(job) if job is not None and job.revision == revision else []
     res = session.execute(
         update(Job)
         .where(Job.id == job_id, Job.revision == revision)
@@ -316,6 +319,7 @@ def _fail(
     )
     if res.rowcount:
         session.commit()
+        _remove_files(paths)
     else:
         session.rollback()
 

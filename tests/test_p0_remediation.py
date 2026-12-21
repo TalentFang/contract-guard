@@ -622,3 +622,141 @@ def test_rate_limit_thresholds_come_from_settings(monkeypatch):
     assert limits["job_read"] == (11, 60.0)
     assert limits["export_delete"] == (13, 3600.0)
     assert limits["events"] == (17, 60.0)
+
+
+# ── M1 最终回归缺陷：worker 启动清理 / 失败清理上传 / PG 迁移事务 ─────────
+
+
+def test_worker_startup_cleans_expired_jobs_and_files(monkeypatch, settings_env, tmp_path):
+    from app import db, worker
+    from app.models import Job, utcnow
+
+    upload_dir = settings_env.upload_dir
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    stale_file = upload_dir / "stale_upload.pdf"
+    stale_file.write_bytes(b"%PDF-1.4 stale")
+
+    with db.get_session_factory()() as session:
+        job = Job(
+            source="file",
+            filename="stale.pdf",
+            file_path=f'["{stale_file}"]',
+            file_size=stale_file.stat().st_size,
+            status="failed",
+            expires_at=utcnow() - dt.timedelta(hours=1),
+        )
+        session.add(job)
+        session.commit()
+        job_id = job.id
+
+    monkeypatch.setattr(settings_env, "cleanup_interval_seconds", 600)
+    processed = []
+    monkeypatch.setattr(worker, "run_once", lambda s: processed.append(s) or False)
+    assert worker.run_forever(settings=settings_env, max_iterations=0) == 0
+    with db.get_session_factory()() as session:
+        assert session.get(Job, job_id) is None
+    assert not stale_file.exists()
+    assert processed == [settings_env]
+
+
+def test_failed_parse_removes_uploaded_files(client, settings_env, tmp_path):
+    import fitz
+
+    # 21 页 PDF 超默认 20 页上限：后台解析失败后必须清理已落盘上传文件
+    pdf_path = tmp_path / "too-many-pages.pdf"
+    doc = fitz.open()
+    for _ in range(21):
+        page = doc.new_page()
+        page.insert_text((72, 72), "合同 test page", fontname="china-s", fontsize=12)
+    doc.save(str(pdf_path))
+    doc.close()
+    data = pdf_path.read_bytes()
+
+    resp = client.post(
+        "/api/v1/jobs",
+        files={"file": ("too-many-pages.pdf", data, "application/pdf")},
+    )
+    assert resp.status_code == 202, resp.text
+    job_id = resp.json()["job_id"]
+    job = client.get(f"/api/v1/jobs/{job_id}").json()
+    assert job["status"] == "failed"
+    assert "页数超过上限" in (job.get("error") or "")
+    assert list(settings_env.upload_dir.glob(f"{job_id}_*")) == []
+    from app import db
+    from app.models import Job
+
+    with db.get_session_factory()() as session:
+        row = session.get(Job, job_id)
+        assert row is not None and row.payload is None
+
+
+def test_postgres_code_column_migration_uses_fresh_inspect_after_failed_tx(monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    from app import db
+
+    class FakeConn:
+        def __init__(self):
+            self.alter_attempted = False
+
+        def execute(self, stmt):
+            sql = str(stmt)
+            if "ALTER TABLE" in sql and not self.alter_attempted:
+                self.alter_attempted = True
+                raise OperationalError(sql, {}, Exception("current transaction is aborted"))
+
+    class FakeEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def __init__(self):
+            self.conn = FakeConn()
+            self.begin_calls = 0
+
+        def begin(self):
+            self.begin_calls += 1
+            conn = self.conn
+
+            class Tx:
+                def __enter__(self):
+                    return conn
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            return Tx()
+
+    class FakeInspector:
+        def __init__(self, length):
+            self.length = length
+
+        def has_table(self, table):
+            return table == "redeem_codes"
+
+        def get_columns(self, table):
+            return [{"name": "code", "type": f"VARCHAR({self.length})"}]
+
+    engine = FakeEngine()
+    column_checks = []
+
+    class ConcurrentInspector(FakeInspector):
+        def get_columns(self, table):
+            # 第一次看到旧宽度，失败回滚后重新 inspect 看到并发迁移已扩宽
+            column_checks.append(table)
+            return super().get_columns(table) if False else [
+                {"name": "code", "type": "VARCHAR(16)" if len(column_checks) == 1 else "VARCHAR(64)"}
+            ]
+
+    monkeypatch.setattr(db, "inspect", lambda target: ConcurrentInspector(16))
+    db._run_light_migrations(engine)
+    assert engine.conn.alter_attempted is True
+    assert column_checks == ["redeem_codes", "redeem_codes"]
+    # 第一次 begin 是失败的 ALTER 事务，后续是旧短码作废事务（相互独立）
+    assert engine.begin_calls >= 2
+
+    # 失败后重新确认为 16 时仍应抛出（不允许静默忽略迁移失败）
+    engine2 = FakeEngine()
+    monkeypatch.setattr(db, "inspect", lambda target: FakeInspector(16))
+    with pytest.raises(OperationalError):
+        db._run_light_migrations(engine2)
