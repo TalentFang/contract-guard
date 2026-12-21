@@ -211,7 +211,9 @@ def test_precision_and_negative_coverage_are_hard_gates():
         st["rule_id"] for st in negative_gate["rules"] if st["negative_support"] < 3
     }
     assert gaps == expected_gaps
-    assert "Z16" in gaps
+    assert gaps
+    assert "Z16" not in gaps
+    assert "B10" in gaps
 
 
 def test_eval_cli_runs_and_writes_json(tmp_path):
