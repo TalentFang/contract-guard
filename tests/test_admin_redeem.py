@@ -58,6 +58,15 @@ def test_admin_auth_503_and_401_same_response(client, settings_env):
     ok = client.get("/api/v1/admin/batches", headers=ADMIN_HEADERS)
     assert ok.status_code == 200
     assert ok.headers.get("cache-control") == "no-store"
+    # 非 ASCII 口令不能因 compare_digest 类型错误变为 500，按口令错误 401 处理
+    non_ascii = client.get(
+        "/api/v1/admin/batches",
+        headers={"X-Admin-Token": "管理口令-非ASCII".encode("utf-8")},
+    )
+    assert non_ascii.status_code == 401
+    assert non_ascii.json() == {"detail": "管理口令不正确"}
+    assert non_ascii.headers.get("cache-control") == "no-store"
+    assert "管理口令-非ASCII" not in non_ascii.text
 
 
 def test_admin_body_limit_413(client):
@@ -68,6 +77,64 @@ def test_admin_body_limit_413(client):
     )
     assert resp.status_code == 413
     assert resp.headers.get("cache-control") == "no-store"
+
+
+def _body_of_size(total: int) -> bytes:
+    base = b'{"count":1}'
+    return base + b" " * (total - len(base))
+
+
+def _batch_count() -> int:
+    with db.get_session_factory()() as session:
+        return session.query(RedeemBatch).count()
+
+
+def test_admin_body_limit_exact_boundary_16kb(client):
+    assert len(_body_of_size(16 * 1024)) == 16 * 1024
+    before = _batch_count()
+    resp = client.post(
+        "/api/v1/admin/redeem-codes",
+        content=_body_of_size(16 * 1024),
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert _batch_count() == before + 1
+
+    before = _batch_count()
+    too_big = client.post(
+        "/api/v1/admin/redeem-codes",
+        content=_body_of_size(16 * 1024 + 1),
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+    )
+    assert too_big.status_code == 413
+    assert too_big.json() == {"detail": "请求体过大"}
+    assert too_big.headers.get("cache-control") == "no-store"
+    assert _batch_count() == before
+
+
+def test_admin_body_limit_chunked_without_content_length_413(client):
+    # 无 Content-Length 的分块上传：实际超过 16KB 必须 413 且不创建批次
+    before = _batch_count()
+    chunks = [
+        b'{"count":1,"note":"',
+        *([b"a" * 4096] * 5),
+        b'"}',
+    ]
+
+    def gen():
+        for chunk in chunks:
+            yield chunk
+
+    resp = client.post(
+        "/api/v1/admin/redeem-codes",
+        content=gen(),
+        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "请求体过大"}
+    assert resp.headers.get("cache-control") == "no-store"
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert _batch_count() == before
 
 
 def test_admin_rate_limit_429_retry_after_and_xff_spoof(client, monkeypatch):
@@ -544,12 +611,14 @@ def test_stats_and_audit_query_filters(client, rental_payload):
     assert stats["by_status"] == {"unused": 0, "used": 1, "expired": 1, "voided": 1}
     assert stats["redeemed_rate"] == round(1 / 3, 4)
     assert stats["expiring_7d"] == 0
-    assert stats["batches"]["total"] == 2
+    # 带 batch_id 筛选时批次数只统计该批次，避免混入全局口径
+    assert stats["batches"]["total"] == 1
 
     all_stats = client.get("/api/v1/admin/stats", headers=ADMIN_HEADERS).json()
     assert all_stats["total"] == 5
     assert all_stats["by_status"]["unused"] == 2  # b2 两个未使用且 3 天后到期
     assert all_stats["expiring_7d"] == 2
+    assert all_stats["batches"]["total"] == 2
 
     audit_resp = client.get(
         f"/api/v1/admin/audit?action=create_batch&batch_id={b2['batch_id']}",

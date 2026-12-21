@@ -228,21 +228,8 @@ def test_cli_issue_writes_private_csv_and_never_prints_codes(token_file, tmp_pat
     assert len(requests) == 2
 
 
-def test_cli_issue_without_out_non_tty_refuses_to_print_codes(token_file, monkeypatch, fake_api, capsys):
-    _, responses = fake_api
-    code = "CG-" + "C" * 32
-    responses.append(
-        _json_response(
-            {
-                "batch_id": "B20261221-CCCCCCCC",
-                "batch_name": "批",
-                "codes": [code],
-                "count": 1,
-                "created_at": "2026-12-21T16:00:00",
-                "expires_at": None,
-            }
-        )
-    )
+def test_cli_issue_without_out_non_tty_refuses_before_api(token_file, monkeypatch, fake_api, capsys):
+    requests, responses = fake_api
 
     class NotTTY(io.StringIO):
         def isatty(self):
@@ -252,7 +239,26 @@ def test_cli_issue_without_out_non_tty_refuses_to_print_codes(token_file, monkey
     assert cli.main(["issue", "--api-base", BASE, "--token-file", str(token_file)]) == 2
     captured = capsys.readouterr()
     assert "--out" in captured.err
-    assert code not in captured.out + captured.err
+    assert requests == [] and responses == []
+
+
+def test_cli_issue_tty_cancel_does_not_call_api_or_create_batch(
+    token_file, monkeypatch, fake_api, capsys, tmp_path
+):
+    requests, responses = fake_api
+
+    class TTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("sys.stdin", TTY())
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["issue", "--api-base", BASE, "--token-file", str(token_file)]) == 2
+    captured = capsys.readouterr()
+    assert "已取消" in captured.err
+    assert requests == [] and responses == []
+    assert not (tmp_path / "redeem-codes.csv").exists()
 
 
 def test_cli_export_private_file_bom_rows_and_overwrite(token_file, tmp_path, fake_api, capsys):
@@ -431,3 +437,20 @@ def test_cli_http_error_and_connection_error(token_file, fake_api, capsys):
     assert cli.main(["batches", "--api-base", BASE, "--token-file", str(token_file)]) == 3
     err = capsys.readouterr().err
     assert "无法连接管理接口" in err and BASE not in err and TOKEN not in err
+
+    # 200 但响应体不是 JSON：友好报错退出 3，不打印原始响应体
+    responses.append(FakeResponse(b"<html>upstream secret-body</html>"))
+    assert cli.main(["batches", "--api-base", BASE, "--token-file", str(token_file)]) == 3
+    err = capsys.readouterr().err
+    assert "非 JSON" in err and "secret-body" not in err and TOKEN not in err
+
+    # 超时/连接异常：不产生 traceback，退出 3
+    responses.append(TimeoutError("timed out"))
+    assert cli.main(["batches", "--api-base", BASE, "--token-file", str(token_file)]) == 3
+    err = capsys.readouterr().err
+    assert "超时" in err and "Traceback" not in err and TOKEN not in err
+
+    responses.append(ConnectionResetError("reset"))
+    assert cli.main(["batches", "--api-base", BASE, "--token-file", str(token_file)]) == 3
+    err = capsys.readouterr().err
+    assert "连接异常" in err and "Traceback" not in err and TOKEN not in err

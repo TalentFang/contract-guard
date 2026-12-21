@@ -364,6 +364,59 @@ def _start_cleanup_thread(stop: threading.Event, settings: Settings) -> None:
     threading.Thread(target=_loop, name="retention-cleanup", daemon=True).start()
 
 
+class _AdminBodyLimitMiddleware:
+    """对管理端请求在进入路由前做实际请求体的流式受限读取（不信任 Content-Length）。
+
+    无 Content-Length/chunked 请求同样按实际字节累计；超过 16KB 立即返回 413，
+    且不调用下游应用，保证不会建批次或写入任何状态。
+    """
+
+    def __init__(self, app):  # type: ignore[no-untyped-def]
+        self.app = app
+
+    async def __call__(self, scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope.get("type") != "http" or not str(scope.get("path", "")).startswith(
+            "/api/v1/admin/"
+        ):
+            await self.app(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return
+            chunk = message.get("body") or b""
+            size += len(chunk)
+            if size > ADMIN_MAX_BODY_BYTES:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "请求体过大"},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Referrer-Policy": "no-referrer",
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Frame-Options": "DENY",
+                    },
+                )
+                await response(scope, receive, send)
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        replayed = False
+
+        async def replay_receive():  # type: ignore[no-untyped-def]
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     # 生产模式启动自检：配置不合规时拒绝启动（异常信息不含任何密钥值）
@@ -391,19 +444,6 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):
-        # 管理端请求体上限 16KB（所有 /api/v1/admin/* POST/PUT/PATCH；超限 413）
-        if request.url.path.startswith("/api/v1/admin/"):
-            raw_length = request.headers.get("content-length")
-            if raw_length:
-                try:
-                    if int(raw_length) > 16 * 1024:
-                        return JSONResponse(
-                            status_code=413,
-                            content={"detail": "请求体过大"},
-                            headers={"Cache-Control": "no-store"},
-                        )
-                except ValueError:
-                    pass
         response = await call_next(request)
         # 匿名任务凭 job_id 访问：避免 URL 经 Referer 泄露到第三方资源
         response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -413,6 +453,8 @@ def create_app() -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    # 后注册为最外层：先按实际请求体拦截超限，再进入路由与其他中间件
+    app.add_middleware(_AdminBodyLimitMiddleware)
     _register_routes(app)
     return app
 
@@ -1601,8 +1643,12 @@ def _register_routes(app: FastAPI) -> None:
             )
             or 0
         )
+        # 带 batch_id 筛选时只统计该批次（去重），不返回全局批次数
         batches_total = int(
-            session.scalar(select(func.count(RedeemBatch.id))) or 0
+            session.scalar(
+                select(func.count(func.distinct(RedeemCode.batch_id))).where(*filters)
+            )
+            or 0
         )
         return {
             "total": total,

@@ -54,7 +54,7 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 158 个用例（`pytest -q` 实测 158 passed；M2 A 线新增 `tests/test_admin_redeem.py`、`tests/test_m2_migrations.py`、`tests/test_redeem_admin_cli.py`），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏；M2 发码管理（`X-Admin-Token` 常量时间鉴权、生产默认配置自检、管理限流、批次/发码/列表掩码/作废/重复与并发幂等/CSV 安全转义与导出审计、审计日志脱敏与筛选、旧库 SQLite 幂等迁移与 legacy 批次归并、CLI 私有文件权限与无明文打印）。
+当前共 161 个用例（`pytest -q` 实测 161 passed；M2 A 线新增 `tests/test_admin_redeem.py`、`tests/test_m2_migrations.py`、`tests/test_redeem_admin_cli.py`），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏；M2 发码管理（`X-Admin-Token` 常量时间鉴权、生产默认配置自检、管理限流、批次/发码/列表掩码/作废/重复与并发幂等/CSV 安全转义与导出审计、审计日志脱敏与筛选、旧库 SQLite 幂等迁移与 legacy 批次归并、CLI 私有文件权限与无明文打印、管理端 chunked/无 Content-Length 实际请求体 16KB 边界与超限不建批次、非 ASCII 口令 401、CLI 发码预设校验/取消不调用 API 与异常响应友好处理）。
 
 ## Docker Compose 部署（caddy + web + api + worker + postgres）
 
@@ -99,14 +99,14 @@ curl http://127.0.0.1:8000/api/v1/health
 | POST | `/events` | 轻量埋点（可选 UTM）；props 限 10 个键、值仅基础类型、单值字符串 ≤200 字符、序列化 ≤1024 字节 |
 | POST | `/admin/redeem-codes` | 管理端批量生成兑换码（`CG-` + 32 位十六进制，128bit 熵），需要 `X-Admin-Token`；`ADMIN_TOKEN` 未配置返回 503，口令错误 401；支持 `batch_name/batch_note/source` |
 | GET | `/admin/batches`、`/admin/batches/{batch_id}` | 批次列表/详情（status 派生：active/expiring/used/expired/voided 等） |
-| POST | `/admin/batches/{batch_id}/void` | 整批作废（仅未使用/未过期/未作废码生效，统一 skipped 计数） |
+| POST | `/admin/batches/{batch_id}/void` | 整批作废（仅未使用且未作废码生效，含已过期未使用码；已使用码不作废；`skipped_used_count` 为已使用码数；重复调用幂等） |
 | GET | `/admin/redeem-codes` | 兑换码列表（仅返回 `masked_code` 如 `CG-…1234`，不返回完整明文码；支持 batch_id/status/limit/offset） |
 | POST | `/admin/redeem-codes/void` | 按码作废（请求体最多 100 个码，自动去重/大写） |
 | GET | `/admin/redeem-codes/export` | 导出完整码 CSV（带 BOM、公式注入转义；单次上限 5000 行，需缩小筛选条件；导出写入审计） |
-| GET | `/admin/stats` | 汇总统计（按状态计数、兑换率、7 天内到期数、批次数） |
+| GET | `/admin/stats` | 汇总统计（按状态计数、兑换率、7 天内到期数、批次数；带 `batch_id` 筛选时各指标与 `batches.total` 均只统计该批次） |
 | GET | `/admin/audit` | 审计日志查询（action/batch_id/limit/offset，详情脱敏不含完整码） |
 
-所有 `/api/v1/admin/*` 接口共用管理限流 `RATE_LIMIT_ADMIN_PER_MINUTE`（默认 60 次/分钟/IP），超限 429；请求体超过 16KB 返回 413；响应带 `Cache-Control: no-store`。
+所有 `/api/v1/admin/*` 接口共用管理限流 `RATE_LIMIT_ADMIN_PER_MINUTE`（默认 60 次/分钟/IP），超限 429；管理端按实际读取的请求体计上限 16KB（含无 `Content-Length` 的 chunked 请求），超过 16KB 返回 413 且不进入处理；响应带 `Cache-Control: no-store`。管理口令非 ASCII 错误输入与其他错误口令一致返回 401，不会触发 500。
 
 鉴权：`Authorization: Bearer <token>`（扩展配对、小程序登录、`/jobs` 请求均可携带）。token 只存摘要；统一归属校验 `_authorize_job`：有主的任务（`user_id` 非空）必须带有效 token 且为本人，匿名/无效 token 返回 403（无效 token 401）；仅匿名创建的任务（`user_id` 为空）可凭不可猜测的 `job_id` 访问。GET/导出/删除/兑换/模拟支付/追加均执行同样校验。
 
@@ -147,6 +147,7 @@ export CG_ADMIN_TOKEN="$(cat /path/to/token)"          # 或 --token-file /path/
 export CG_ADMIN_API_BASE=http://127.0.0.1:8000          # 默认即本机 8000
 
 # 生成 100 个码并写私有 CSV（0600；--out 已存在需 --force；stdout 不打印明文码）
+# 未指定 --out 时：非 TTY 直接拒绝且不调用发码 API；TTY 下先确认（默认 redeem-codes.csv）
 python tools/redeem_admin.py issue --count 100 --expires-days 30 --note "内测" \
   --batch-name "内测20261221" --out ./private/redeem-20261221.csv
 
@@ -214,4 +215,5 @@ python tools/redeem_admin.py audit --action export --limit 50 --json
 - 模型调用未做结果缓存与并发限流；单份成本目标（≤¥0.5/份、<90 秒）需在有 DeepSeek key 后按真实合同样本压测。
 - SQLite 用于本地/测试；生产请用 Docker Compose 的 PostgreSQL（`postgresql+psycopg://...`）。
 - 数据库无完整迁移工具：MVP 用 `create_all` + 启动时轻量补列（已自动兼容旧库补 `jobs.revision`），后续结构性变更建议引入 Alembic。
+- M2 A 线迁移（`_run_m2_admin_migrations`：补 `voided_at/void_reason`、索引、legacy 批次归并）本地仅完成 SQLite 幂等实测；PostgreSQL 分支（`TIMESTAMP`/`VARCHAR`、并发补列/建索引、legacy 插入冲突重试）尚无本地 PG 实跑证据，需 QA/运维在 PostgreSQL 环境补跑并发/重跑/全新与 M1 升级迁移测试后才能视为通过。
 - 部署上线所需的域名、HTTPS 证书、对象存储、微信/支付商户配置等由主人后续提供；当前仅提供本地 Compose + Caddy 反代。

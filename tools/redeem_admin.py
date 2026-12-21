@@ -13,7 +13,6 @@ import csv
 import io
 import json
 import os
-import re
 import stat
 import sys
 import urllib.error
@@ -174,7 +173,12 @@ def _api_request(
             payload = resp.read()
             if raw:
                 return payload
-            return json.loads(payload.decode("utf-8")) if payload else {}
+            if not payload:
+                return {}
+            try:
+                return json.loads(payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(0, "管理接口返回了非 JSON 响应") from None
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -188,6 +192,10 @@ def _api_request(
         raise ApiError(exc.code, detail) from None
     except urllib.error.URLError:
         raise ApiError(0, "无法连接管理接口，请检查 --api-base 与服务状态") from None
+    except TimeoutError:
+        raise ApiError(0, "管理接口请求超时，请稍后重试") from None
+    except OSError:
+        raise ApiError(0, "管理接口连接异常，请检查 --api-base 与服务状态") from None
 
 
 def _preflight_output(path: str, *, force: bool) -> None:
@@ -238,9 +246,24 @@ def _cmd_issue(ctx: Context, args: argparse.Namespace) -> int:
     _check_range("--count", args.count, 1, 200)
     if args.expires_days is not None:
         _check_range("--expires-days", args.expires_days, 1, 365)
-    if args.out:
-        # 本地先检查输出路径，避免已存在/目录不存在时白发批次
-        _preflight_output(args.out, force=args.force)
+    # 所有 --out/TTY/确认/路径校验必须在调用发码 API 之前完成，避免批次已创建但完整码丢失
+    out_path = args.out
+    if out_path:
+        _preflight_output(out_path, force=args.force)
+    else:
+        if not sys.stdin.isatty():
+            raise ValueError(
+                "未指定 --out：完整兑换码不会打印到终端，请用 --out FILE 保存为 0600 文件"
+            )
+        out_path = "redeem-codes.csv"
+        _preflight_output(out_path, force=args.force)
+        answer = (
+            input(f"未指定 --out：将完整兑换码写入 {out_path}（权限 0600）？[y/N]: ")
+            .strip()
+            .lower()
+        )
+        if answer not in ("y", "yes"):
+            raise ValueError("已取消：未保存完整兑换码（未调用发码接口）")
     body: dict = {"count": args.count}
     for key, value in (
         ("note", args.note),
@@ -254,18 +277,6 @@ def _cmd_issue(ctx: Context, args: argparse.Namespace) -> int:
     data = _api_request(ctx, "POST", "/api/v1/admin/redeem-codes", body=body)
     codes = list(data.get("codes") or [])
     batch_id = str(data.get("batch_id") or "")
-    out_path = args.out
-    if not out_path:
-        if not sys.stdin.isatty():
-            raise ValueError(
-                "未指定 --out：完整兑换码不会打印到终端，请用 --out FILE 保存为 0600 文件"
-            )
-        safe_batch = re.sub(r"[^A-Za-z0-9_-]", "", batch_id) or "batch"
-        candidate = f"redeem-codes-{safe_batch}.csv"
-        answer = input(f"将完整兑换码写入 {candidate}（权限 0600）？[y/N]: ").strip().lower()
-        if answer not in ("y", "yes"):
-            raise ValueError("已取消：未保存完整兑换码")
-        out_path = candidate
     csv_bytes = _private_csv(
         ["code", "batch_id", "batch_name", "note", "created_at", "expires_at"],
         [
