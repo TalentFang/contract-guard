@@ -268,3 +268,62 @@ def test_v22_semantic_fixes_specific_generic_and_overlap():
 def test_z13_rate_fixed_amount_cap_and_scoped_negations(text, should_hit):
     hits = _hit_ids(text, "租房")
     assert ("Z13" in hits) is should_hit, (text, hits)
+
+
+def test_pdf_eval_p0_f08_negation_and_b10_boundary():
+    """P0-1/P0-2：余额不退须命中；可退/可返还不误报；投保本附加险不触发 B10。"""
+    assert "F08" in _hit_ids("会员卡有效期届满后余额自动清零，不予退还。", "健身/预付")
+    assert "F08" in _hit_ids("会员卡有效期届满后余额不退。", "健身/预付")
+    assert "F08" not in _hit_ids("会员卡有效期届满后余额可退还。", "健身/预付")
+    assert "F08" not in _hit_ids("剩余金额可返还。", "健身/预付")
+    assert "B10" not in _hit_ids("可投保本附加险，保障范围以条款为准。", "保险")
+    assert "B10" in _hit_ids("本理财产品保本保收益。", "保险")
+    assert "B10" in _hit_ids("该产品保本，年化收益固定。", "保险")
+
+
+def test_pdf_eval_p0_prohibition_clauses_do_not_suppress_real_unfair_terms():
+    """P0-3：禁止行为条款不误报；真正的概不退费/强制培训贷/违规收集仍命中。"""
+    assert "T02" not in _hit_ids("培训机构不得使用培训贷款方式。", "培训贷")
+    assert "T02" in _hit_ids("机构强制学员办理培训贷。", "培训贷")
+    assert "T03" not in _hit_ids("甲方制定的格式条款、通知、声明、店堂告示、消费者须知等不得包含概不退款、预付卡不补办、解释权归经营者等不公平规定。", "通用")
+    assert "T03" in _hit_ids("本机构规定学员退费一律概不退费。", "培训贷")
+    assert "T01" not in _hit_ids("培训机构不得向学员作出保过、包过承诺。", "培训贷")
+    assert "T01" in _hit_ids("本课程承诺保过、包过，不过全额退款。", "培训贷")
+    assert "G04" not in _hit_ids("未经乙方同意，甲方不得收集、使用、加工、传输乙方的个人信息。", "通用")
+    assert "G04" in _hit_ids("未经用户同意，甲方收集用户人脸信息。", "通用")
+
+
+def test_pdf_eval_p1_public_compliance_clauses_do_not_trigger():
+    """P1-1：公开官方示范保险/培训条款不触发标准误报规则，合成风险仍命中。"""
+    assert "B01" not in _hit_ids("在上述保险责任范围内，下列情况下，保险人不负责赔偿。", "保险")
+    assert "B01" in _hit_ids("保险人对下列情形不承担赔偿责任。", "保险")
+    assert "B03" not in _hit_ids("全部损失赔款＝保险金额－绝对免赔额。", "保险")
+    assert "B03" in _hit_ids("本保险仅限社保范围内用药及住院费用报销。", "保险")
+    assert "B04" not in _hit_ids("保险责任开始前解除合同，收取3%退保手续费并退还保险费。", "保险")
+    assert "B07" not in _hit_ids("被保险人已从第三方取得赔偿的，保险人相应扣减赔偿金额。", "保险")
+    assert "B09" not in _hit_ids("发生保险事故时，应及时采取合理的施救措施，并在保险事故发生后48小时内通知保险人。", "保险")
+    assert "T03" not in _hit_ids("违约金（应不超过造成损失金额的30%）。", "培训贷")
+    assert "T03" in _hit_ids("违约金为学费的30%。", "培训贷")
+    assert "G01" not in _hit_ids("因不可抗力不能履行合同的，根据不可抗力的影响，部分或者全部免除责任。", "通用")
+    assert "G01" in _hit_ids("本店对任何损失概不负责。", "通用")
+
+
+def test_pdf_eval_p1_remaining_public_compliance_boundaries():
+    """P1-1 复测残余公开合规句：保底线/违约终止/赠送不回补/主体处分限制不误报。"""
+    assert "F02" not in _hit_ids(
+        "不记名的计次卡、计时卡、储值卡有效期限为（不少于3 年），自年月日至年月日；", "健身/预付"
+    )
+    assert "F02" in _hit_ids("储值卡有效期限为3年，过期作废。", "健身/预付")
+    assert "G09" not in _hit_ids(
+        "甲方因合并、分立将合同权利义务转让给第三方的，应要求新主体书面承诺继续履约，并承担履约担保责任。", "通用"
+    )
+    assert "G09" not in _hit_ids("（六）乙方不得将本合同培训课程或培训账号擅自共享给第三方。", "培训贷")
+    assert "G09" in _hit_ids("甲方可将学员个人信息共享给第三方。", "通用")
+    assert "G05" not in _hit_ids(
+        "（三）甲方向乙方赠送商品或者服务，在本合同解除后（冷静期除外），乙方无需返还或者折价补偿。", "健身/预付"
+    )
+    assert "G05" not in _hit_ids(
+        "（六）乙方逾期未支付培训费用的，甲方有权中止培训服务，经书面催告后仍不支付的，甲方有权终止培训服务。", "培训贷"
+    )
+    assert "G05" in _hit_ids("本店可随时终止服务，无需通知。", "健身/预付")
+    assert "G05" in _hit_ids("甲方有权单方调整服务价格，无需通知。", "健身/预付")

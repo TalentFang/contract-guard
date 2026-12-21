@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.parse import ParseError, extract_pages, ocr_available
+from app.parse import ParseError, extract_pages, normalize_ocr_subjects, ocr_available
 from app.config import Settings
 
 
@@ -96,3 +96,21 @@ def test_image_upload_recognized(tmp_path):
     pages = extract_pages(img, "contract.png", settings)
     assert len(pages) == 1 and pages[0].source == "ocr"
     assert "押金" in pages[0].text
+
+
+def test_ocr_subject_normalization_is_controlled():
+    text = "申方应于三日内退还押金；己方逾期付款的，已方承担违约责任。"
+    fixed = normalize_ocr_subjects(text)
+    assert "甲方" in fixed and "乙方" in fixed
+    assert "申方" not in fixed and "己方" not in fixed and "已方" not in fixed
+    # 仅替换受控主体词，不触碰其他正文
+    assert "押金" in fixed and "违约责任" in fixed
+
+
+def test_text_layer_subject_words_not_rewritten(tmp_path, settings_env):
+    """文本层原样保留；OCR 主体纠错不得作用到文本层或页码。"""
+    pdf = tmp_path / "text-subject.pdf"
+    _write_text_pdf(pdf, ["申方声明：本页为文本层原文，不得替换。"])
+    pages = extract_pages(pdf, "text-subject.pdf", settings_env)
+    assert len(pages) == 1 and pages[0].page_no == 1 and pages[0].source == "text"
+    assert "申方" in pages[0].text and "甲方" not in pages[0].text

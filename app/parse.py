@@ -127,6 +127,21 @@ def _visible_len(text: str) -> int:
     return len(re.sub(r"\s+", "", text or ""))
 
 
+# RapidOCR 对合同常见主体词的形近误识别（仅作用于 OCR 文本，不改文本层/页码）。
+_OCR_SUBJECT_FIXES = (
+    ("申方", "甲方"),
+    ("己方", "乙方"),
+    ("已方", "乙方"),
+)
+
+
+def normalize_ocr_subjects(text: str) -> str:
+    """对 OCR 文本做受控的主体词形近纠错，不改变页面结构与引用位置。"""
+    for wrong, right in _OCR_SUBJECT_FIXES:
+        text = text.replace(wrong, right)
+    return text
+
+
 def _get_ocr_engine():
     """惰性初始化 RapidOCR（onnxruntime CPU）；不可用时返回 None。"""
     global _ocr_engine, _ocr_failed
@@ -224,7 +239,7 @@ def _vlm_transcribe(img_bytes: bytes, settings: Settings) -> str:
 
 
 def _recognize_image(img_bytes: bytes, settings: Settings) -> tuple[str, str]:
-    text = _ocr_image_bytes(img_bytes, settings)
+    text = normalize_ocr_subjects(_ocr_image_bytes(img_bytes, settings))
     if _visible_len(text) >= 5:
         return text, "ocr"
     if vlm_available(settings):
