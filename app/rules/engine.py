@@ -11,6 +11,7 @@ from typing import Iterable, Sequence
 
 from ..normalize import extract_quote_for_span, normalize_text, sentence_span_in_norm
 from ..split import Clause
+from .safety import RegexSafetyError, validate_regex_safety
 
 RULES_PATH = Path(__file__).with_name("rules.json")
 
@@ -65,9 +66,11 @@ def _compile_rule(raw: dict) -> Rule:
         fix=str(raw.get("fix", "")),
     )
     try:
+        for pattern in [*rule.patterns, *rule.negations]:
+            validate_regex_safety(pattern, owner=f"规则 {rule.id}")
         rule.compiled = [re.compile(p, re.IGNORECASE) for p in rule.patterns]
         rule.compiled_negations = [re.compile(p, re.IGNORECASE) for p in rule.negations]
-    except re.error as exc:  # 规则 JSON 写错时尽早暴露
+    except (re.error, RegexSafetyError) as exc:  # 规则 JSON 写错/过危险时尽早暴露
         raise ValueError(f"规则 {rule.id} 正则错误: {exc}") from exc
     return rule
 
