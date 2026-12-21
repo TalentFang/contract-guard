@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""规则评测脚本：按 M2 方案 §3.4 对 dev / QA holdout 评测集计算指标。
+
+用法:
+    /home/fangkun/work-m1/venv/bin/python tools/eval_rules.py
+    python -m tools.eval_rules --cases tests/eval/dev_cases.jsonl --json-out /tmp/eval.json
+    python tools/eval_rules.py --cases <qa_holdout.jsonl> --label holdout
+
+指标口径（方案 §3.4）:
+  - 每条 case 以 P = 命中规则 id 集合、E = expected_rules；
+    TP = |E ∩ P|，FP = |P \\ E|，FN = |E \\ P|；forbidden_hits = P ∩ forbidden_rules。
+  - 整体正例召回 = ΣTP / Σ|E|（micro，expected_rules 非空的所有 case）。
+  - 改写（paraphrase）召回单独统计。
+  - 高风险召回 = 期望规则 severity=="high" 的 ΣTP / ΣE。
+  - 否定/负例误报率 = type ∈ {negation, negative, hard_negative} 且
+    (|P \\ E| > 0 或 forbidden_hits > 0) 的 case 数 / 该类 case 总数。
+  - 每条规则 recall = 该规则在 E 出现的 case 中被 P 命中的比例；
+    precision = 该规则 TP case 数 / 被 P 预测的 case 数；support 同 E 出现次数。
+  - 无正例覆盖的规则在 --require-all-rules-covered（默认开）下判失败。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Iterable
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.parse import PageText  # noqa: E402
+from app.rules import RULES_PATH, load_rules, match_rules  # noqa: E402
+from app.split import split_clauses  # noqa: E402
+
+DEFAULT_CASES = ROOT / "tests" / "eval" / "dev_cases.jsonl"
+NEGATIVE_TYPES = {"negation", "negative", "hard_negative"}
+VALID_TYPES = {"positive", "paraphrase", "negation", "negative", "hard_negative"}
+# 评测集可使用英文场景键或引擎中文场景名；两者都映射到引擎 active 规则过滤值。
+SCENARIO_ALIASES = {
+    "rental": "租房",
+    "labor": "劳动",
+    "insurance": "保险",
+    "training_loan": "培训贷",
+    "fitness": "健身/预付",
+    "general": "通用",
+    "租房": "租房",
+    "劳动": "劳动",
+    "保险": "保险",
+    "培训贷": "培训贷",
+    "健身/预付": "健身/预付",
+    "通用": "通用",
+}
+REQUIRED_CASE_KEYS = {"case_id", "scenario", "text", "expected_rules", "type"}
+
+
+class EvalDataError(ValueError):
+    """评测集或规则文件格式错误。"""
+
+
+def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """读取 JSONL 评测集并校验基本 schema / 场景 / 类型。"""
+    path = Path(path or DEFAULT_CASES)
+    if not path.is_file():
+        raise EvalDataError(f"评测集不存在: {path}")
+    cases: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise EvalDataError(f"{path}:{line_no} JSON 解析失败: {exc}") from exc
+        if not isinstance(item, dict):
+            raise EvalDataError(f"{path}:{line_no} 必须是 JSON 对象")
+        missing = REQUIRED_CASE_KEYS - set(item)
+        if missing:
+            raise EvalDataError(f"{path}:{line_no} 缺少字段: {sorted(missing)}")
+        case_id = str(item["case_id"])
+        if not case_id or case_id in seen_ids:
+            raise EvalDataError(f"{path}:{line_no} case_id 为空或重复: {case_id!r}")
+        seen_ids.add(case_id)
+        scenario = str(item["scenario"])
+        if scenario not in SCENARIO_ALIASES:
+            raise EvalDataError(f"{path}:{line_no} 未知 scenario: {scenario!r}")
+        case_type = str(item["type"])
+        if case_type not in VALID_TYPES:
+            raise EvalDataError(f"{path}:{line_no} 未知 type: {case_type!r}")
+        expected = item["expected_rules"]
+        forbidden = item.get("forbidden_rules", [])
+        if not isinstance(expected, list) or not all(isinstance(x, str) for x in expected):
+            raise EvalDataError(f"{path}:{line_no} expected_rules 必须是字符串数组")
+        if not isinstance(forbidden, list) or not all(isinstance(x, str) for x in forbidden):
+            raise EvalDataError(f"{path}:{line_no} forbidden_rules 必须是字符串数组")
+        cases.append(
+            {
+                "case_id": case_id,
+                "scenario": scenario,
+                "text": str(item["text"]),
+                "expected_rules": list(expected),
+                "forbidden_rules": list(forbidden),
+                "type": case_type,
+                "severity_expect": str(item.get("severity_expect", "any")),
+                "notes": str(item.get("notes", "")),
+            }
+        )
+    if not cases:
+        raise EvalDataError(f"评测集为空: {path}")
+    return cases
+
+
+def _matched_rule_ids(text: str, scenario: str, rules: Iterable[Any]) -> set[str]:
+    engine_scenario = SCENARIO_ALIASES.get(scenario, scenario)
+    clauses = split_clauses([PageText(page_no=1, text=text, source="text")])
+    hits = match_rules(clauses, scenario=engine_scenario, rules=list(rules))
+    return {h.rule.id for h in hits}
+
+
+def evaluate(
+    cases_path: str | Path | None = None,
+    *,
+    rules_path: str | Path | None = None,
+    min_recall: float = 0.90,
+    min_high_risk_recall: float = 0.95,
+    max_negative_fp: float = 0.10,
+    require_all_rules_covered: bool = True,
+    min_rules: int = 60,
+    label: str = "dev",
+) -> dict[str, Any]:
+    """运行评测并返回完整指标 + 阈值判定结果（不直接退出）。"""
+    rules = load_rules(rules_path or RULES_PATH)
+    rules_by_id = {r.id: r for r in rules}
+    cases = load_cases(cases_path)
+
+    for case in cases:
+        unknown = (set(case["expected_rules"]) | set(case["forbidden_rules"])) - set(rules_by_id)
+        if unknown:
+            raise EvalDataError(f"case {case['case_id']} 引用未知规则: {sorted(unknown)}")
+
+    per_rule: dict[str, dict[str, Any]] = {
+        r.id: {
+            "rule_id": r.id,
+            "scenario": r.scenario,
+            "severity": r.severity,
+            "support": 0,
+            "predicted": 0,
+            "tp": 0,
+            "fp": 0,
+            "fn": 0,
+            "false_negatives": [],
+            "false_positives": [],
+        }
+        for r in rules
+    }
+
+    total_tp = total_expected = 0
+    para_tp = para_expected = 0
+    high_tp = high_expected = 0
+    neg_total = neg_fp = 0
+    forbidden_hits_total = 0
+    failures: list[dict[str, Any]] = []
+    positive_cases = 0
+    paraphrase_cases = 0
+
+    for case in cases:
+        case_id = case["case_id"]
+        predicted = _matched_rule_ids(case["text"], case["scenario"], rules)
+        expected = set(case["expected_rules"])
+        forbidden = set(case["forbidden_rules"])
+        tp = expected & predicted
+        fp = predicted - expected
+        fn = expected - predicted
+        forbidden_hits = predicted & forbidden
+        forbidden_hits_total += len(forbidden_hits)
+
+        if expected:
+            positive_cases += 1
+            total_tp += len(tp)
+            total_expected += len(expected)
+            if case["type"] == "paraphrase":
+                paraphrase_cases += 1
+                para_tp += len(tp)
+                para_expected += len(expected)
+            for rid in expected:
+                if rules_by_id[rid].severity == "high":
+                    high_expected += 1
+                    if rid in tp:
+                        high_tp += 1
+
+        if case["type"] in NEGATIVE_TYPES:
+            neg_total += 1
+            if fp or forbidden_hits:
+                neg_fp += 1
+
+        for rid in tp:
+            per_rule[rid]["tp"] += 1
+        for rid in expected:
+            per_rule[rid]["support"] += 1
+            if rid in fn:
+                per_rule[rid]["fn"] += 1
+                per_rule[rid]["false_negatives"].append(case_id)
+        for rid in predicted:
+            per_rule[rid]["predicted"] += 1
+            if rid in fp:
+                per_rule[rid]["fp"] += 1
+                per_rule[rid]["false_positives"].append(case_id)
+
+        if fp or fn or forbidden_hits:
+            failures.append(
+                {
+                    "case_id": case_id,
+                    "type": case["type"],
+                    "scenario": case["scenario"],
+                    "missing": sorted(fn),
+                    "unexpected": sorted(fp),
+                    "forbidden_hits": sorted(forbidden_hits),
+                }
+            )
+
+    for st in per_rule.values():
+        st["recall"] = round(st["tp"] / st["support"], 4) if st["support"] else None
+        st["precision"] = round(st["tp"] / st["predicted"], 4) if st["predicted"] else None
+
+    overall_recall = total_tp / total_expected if total_expected else 0.0
+    paraphrase_recall = para_tp / para_expected if para_expected else 0.0
+    high_recall = high_tp / high_expected if high_expected else 0.0
+    negative_fp_rate = neg_fp / neg_total if neg_total else 0.0
+    uncovered_rules = sorted(rid for rid, st in per_rule.items() if st["support"] == 0)
+
+    checks = {
+        "rule_count_ok": len(rules) >= min_rules,
+        "all_rules_covered": (not require_all_rules_covered) or not uncovered_rules,
+        "recall_ok": overall_recall >= min_recall,
+        "high_risk_recall_ok": high_recall >= min_high_risk_recall,
+        "negative_fp_ok": negative_fp_rate <= max_negative_fp,
+    }
+    checks["passed"] = all(checks.values())
+
+    return {
+        "label": label,
+        "cases_path": str(Path(cases_path or DEFAULT_CASES)),
+        "rules_path": str(Path(rules_path or RULES_PATH)),
+        "rule_count": len(rules),
+        "case_count": len(cases),
+        "positive_case_count": positive_cases,
+        "paraphrase_case_count": paraphrase_cases,
+        "negative_case_count": neg_total,
+        "overall": {
+            "expected_total": total_expected,
+            "tp_total": total_tp,
+            "recall": round(overall_recall, 4),
+            "paraphrase_recall": round(paraphrase_recall, 4),
+            "high_risk_expected": high_expected,
+            "high_risk_tp": high_tp,
+            "high_risk_recall": round(high_recall, 4),
+            "negative_fp_cases": neg_fp,
+            "negative_fp_rate": round(negative_fp_rate, 4),
+            "forbidden_hits": forbidden_hits_total,
+            "precision": (
+                round(
+                    sum(st["tp"] for st in per_rule.values())
+                    / sum(st["predicted"] for st in per_rule.values()),
+                    4,
+                )
+                if sum(st["predicted"] for st in per_rule.values())
+                else 0.0
+            ),
+        },
+        "thresholds": {
+            "min_rules": min_rules,
+            "min_recall": min_recall,
+            "min_high_risk_recall": min_high_risk_recall,
+            "max_negative_fp": max_negative_fp,
+            "require_all_rules_covered": require_all_rules_covered,
+        },
+        "uncovered_rules": uncovered_rules,
+        "checks": checks,
+        "rules": [per_rule[r.id] for r in rules],
+        "failures": failures,
+    }
+
+
+def _print_report(result: dict[str, Any], *, verbose: bool = False) -> None:
+    print(f"[eval:{result['label']}] cases={result['case_count']} rules={result['rule_count']}")
+    print(f"{'rule':<6} {'scen':<7} {'sev':<7} {'sup':>4} {'pred':>5} {'tp':>3} {'fp':>3} {'recall':>7} {'prec':>7}")
+    for st in result["rules"]:
+        recall = f"{st['recall']:.3f}" if st["recall"] is not None else "   -  "
+        prec = f"{st['precision']:.3f}" if st["precision"] is not None else "   -  "
+        print(
+            f"{st['rule_id']:<6} {st['scenario']:<7} {st['severity']:<7} "
+            f"{st['support']:>4} {st['predicted']:>5} {st['tp']:>3} {st['fp']:>3} {recall:>7} {prec:>7}"
+        )
+    ov = result["overall"]
+    print("overall:")
+    print(f"  recall={ov['recall']:.4f} ({ov['tp_total']}/{ov['expected_total']})")
+    print(f"  paraphrase_recall={ov['paraphrase_recall']:.4f}")
+    print(f"  high_risk_recall={ov['high_risk_recall']:.4f} ({ov['high_risk_tp']}/{ov['high_risk_expected']})")
+    print(
+        f"  negative_fp_rate={ov['negative_fp_rate']:.4f} "
+        f"({ov['negative_fp_cases']}/{result['negative_case_count']}) forbidden_hits={ov['forbidden_hits']}"
+    )
+    print(f"  precision={ov['precision']:.4f}")
+    if result["uncovered_rules"]:
+        print(f"  uncovered_rules: {','.join(result['uncovered_rules'])}")
+    if result["failures"]:
+        print(f"failure cases: {len(result['failures'])}")
+        for f in result["failures"]:
+            print(
+                f"  {f['case_id']} [{f['type']}] missing={f['missing']} "
+                f"unexpected={f['unexpected']} forbidden={f['forbidden_hits']}"
+            )
+    print(f"checks: {result['checks']}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cases", default=str(DEFAULT_CASES), help="评测集 JSONL 路径")
+    parser.add_argument("--rules", default=str(RULES_PATH), help="规则库 JSON 路径")
+    parser.add_argument("--json-out", default="", help="将完整指标写入 JSON 文件")
+    parser.add_argument("--min-recall", type=float, default=0.90)
+    parser.add_argument("--min-high-risk-recall", type=float, default=0.95)
+    parser.add_argument("--max-negative-fp", type=float, default=0.10)
+    parser.add_argument(
+        "--require-all-rules-covered",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="要求每条规则至少 1 条正例（默认开）",
+    )
+    parser.add_argument("--label", choices=["dev", "holdout"], default="dev")
+    parser.add_argument("--verbose", action="store_true", help="输出全部失败 case 与逐规则明细")
+    args = parser.parse_args(argv)
+
+    try:
+        result = evaluate(
+            args.cases,
+            rules_path=args.rules,
+            min_recall=args.min_recall,
+            min_high_risk_recall=args.min_high_risk_recall,
+            max_negative_fp=args.max_negative_fp,
+            require_all_rules_covered=args.require_all_rules_covered,
+            label=args.label,
+        )
+    except (EvalDataError, ValueError) as exc:
+        print(f"eval error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json_out:
+        out = Path(args.json_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _print_report(result, verbose=args.verbose)
+    return 0 if result["checks"]["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

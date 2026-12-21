@@ -18,7 +18,7 @@ app/
   split.py            条款切分（带页码）
   rules/
     engine.py         规则加载、场景识别、正则匹配、否定语境排除
-    rules.json        规则库（当前 32 条，可继续扩充）
+    rules.json        规则库（当前 64 条，M2 评测集与评测脚本见 `tools/eval_rules.py`、`tests/eval/dev_cases.jsonl`）
   services/
     review.py         OpenAI 兼容 LLM 调用（DeepSeek 默认；无 key 自动降级）
     pipeline.py       流水线：解析→切分→规则→模型→引用校验(重试一次)→合并去重→报告落库→清理
@@ -52,7 +52,7 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/python -m pytest -q
 ```
 
-当前共 125 个用例（`pytest -q` 实测 125 passed；M1 P0 整改新增 `tests/test_p0_remediation.py`），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏。
+当前共 135 个用例（`pytest -q` 实测 135 passed, 1 skipped；M1 P0 整改新增 `tests/test_p0_remediation.py`；M2 规则新增 `tests/test_rule_eval.py`、`tests/test_rules_safety.py`，其中 holdout 用例仅在设置 `RULE_HOLDOUT_FILE` 时运行，否则跳过），覆盖：文本归一化/全半角空白、quote 引用校验与幻觉丢弃（最短 10 字、条数上限、去重）、页码溯源、规则匹配与否定语境、三份自拟示例合同（`tests/fixtures/rental_contract.txt`、`labor_contract.txt`、`insurance_contract.txt`，均为虚构测试文本）、PDF 文本层/扫描件 OCR/图片解析、任务全流程（锁定→兑换码解锁→导出→删除）、模拟支付、微信登录 dev 回落开关、配对码并发单次使用、鉴权归属（匿名/本人/他人 token）、CORS（Web 与 chrome-extension，通配符不放开）、小程序逐张追加文件与状态机并发保护、文件数与总大小/配额限流、失败任务清空 payload、worker 轮询、LLM 失败降级与引用失败重试一次；受信代理真实 IP 解析与防 XFF 伪造、匿名限流过期键清理、旧库补 `jobs.revision` 迁移、text_payload 字符上限、追加计入限流/配额；生产启动自检（强口令/HTTPS CORS/拒绝 SQLite 与 Mock/DevAuth 等）、128bit 兑换码/配对码与旧短码作废迁移、pair/redeem/events/导出删除限流、上传 magic bytes 与图片像素上限、日志脱敏。
 
 ## Docker Compose 部署（caddy + web + api + worker + postgres）
 
@@ -152,7 +152,8 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 - 场景识别按 `rules/engine.py` 的 `SCENARIO_KEYWORDS` 打分，0 分归「通用」；匹配时会过滤 `scenario` 相同或「通用」的规则。
 - 新增规则后**重启 API/worker**（规则加载有进程内缓存；JSON 写错或正则非法会在启动/首次加载时报错并指出规则 id）。
 - 否定语境（如「押金无息全额退还」「乙方不得转租」「试用期不超过六个月」）必须写进 `negations`，避免误报。
-- 当前 32 条：租房 9（Z01–Z09，含单方涨租、自动续租）、劳动 7（L01–L07）、保险 4（B01–B04）、培训贷 4（T01–T04）、健身/预付 4（F01–F04）、通用 4（G01–G04）。
+- 当前 64 条：租房 15（Z01–Z15）、劳动 13（L01–L13）、保险 9（B01–B07/B09/B10）、培训贷 9（T01–T09）、健身/预付 9（F01–F09）、通用 9（G01–G09）；其中 high 34 条。
+- 规则评测：`python tools/eval_rules.py`（默认读取 `tests/eval/dev_cases.jsonl`，可用 `--cases <path> --label holdout --json-out <file>` 运行 QA 独立 holdout）；阈值：总体正例召回 ≥0.90、高风险召回 ≥0.95、否定/负例误报率 ≤0.10、每条规则至少 1 条正例、规则数 ≥60。
 
 ## 引用校验与防幻觉
 
@@ -163,7 +164,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 
 ## 已知限制与后续（W4 方向）
 
-- 规则库当前 32 条（租房/劳动/保险/培训贷/健身预付/通用），W4 需扩充到 60–80 条并建立召回评测集。
+- 规则库已扩充到 64 条（租房/劳动/保险/培训贷/健身预付/通用），配套 dev 评测集、评测脚本与正则安全测试；QA 独立 holdout 由 QA 终验运行。
 - 真实微信小程序登录需要 `WX_APPID`、`WX_SECRET`；未配置时默认拒绝（503），仅显式开启 `DEV_AUTH_ENABLED=true` 的本地/测试环境走 dev 回落。
 - 真实支付未接入：当前用兑换码 / 条件开启的 `MOCK-PAY` / `/mock-pay` 闭环；`ALLOW_MOCK_PAYMENT` 默认关闭。
 - VLM 兜底仅实现了图片转录调用路径，尚未用真实 key 做端到端质量验证；无 `VLM_API_KEY` 时共用 `LLM_*` 配置。
