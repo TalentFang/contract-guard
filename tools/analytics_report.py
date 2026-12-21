@@ -5,6 +5,8 @@
   ADMIN_TOKEN=... python tools/analytics_report.py funnel --from 2026-12-01 --to 2026-12-07 [--daily] [--utm-source xiaohongshu]
   ADMIN_TOKEN=... python tools/analytics_report.py summary --from 2026-12-01 --to 2026-12-07
   python tools/analytics_report.py --help
+
+认证只读环境变量 ADMIN_TOKEN 或 0600 文件 ADMIN_TOKEN_FILE；不接受 --token。
 """
 
 from __future__ import annotations
@@ -20,7 +22,6 @@ def main(argv: list[str] | None = None) -> int:
     base, rest = parse_base(list(sys.argv[1:] if argv is None else argv))
     parser = argparse.ArgumentParser(description="合同避坑审查 M2 埋点查询（管理员只读）")
     parser.add_argument("--base", help="后端地址（默认 ADMIN_API_BASE 或 http://127.0.0.1:8000）")
-    parser.add_argument("--token", help="管理员口令（默认读 ADMIN_TOKEN）")
     parser.add_argument("--json", action="store_true", help="输出原始 JSON")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("funnel", "summary"):
@@ -49,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.daily:
             params["daily"] = "1"
     try:
-        data = request_json(base, f"/api/v1/admin/analytics/{args.command}", token=args.token, params=params)
+        data = request_json(base, f"/api/v1/admin/analytics/{args.command}", params=params)
     except Exception as exc:  # noqa: BLE001
         return fail(str(exc))
 

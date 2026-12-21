@@ -78,7 +78,7 @@ class Job(Base):
     delete_token: Mapped[str] = mapped_column(String(64), default=new_delete_token)
     # M2 埋点：随机 128bit track_id（对外暴露的非机密任务关联键，绝不等同 job_id/鉴权）
     analytics_id: Mapped[str | None] = mapped_column(
-        String(32), nullable=True, default=lambda: secrets.token_hex(16), index=True
+        String(32), nullable=True, default=lambda: secrets.token_hex(16)
     )
     # 匿名统计标识（客户端随机生成，180 天轮换；不存 IP/user_id）
     anon_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

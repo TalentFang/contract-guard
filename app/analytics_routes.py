@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from . import db
 from .config import get_settings
+from .analytics_audit import record_admin_query
 from .models import utcnow
 from .services import analytics as analytics_service
 
@@ -28,15 +29,35 @@ def _main():
     return main_mod
 
 
+async def _read_limited_body(request: Request, limit: int) -> bytes:
+    """在读取前检查 Content-Length，并流式累计读取；超限立即 413（不完整缓冲 body）。"""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_len = int(declared)
+        except ValueError:
+            raise HTTPException(400, "Content-Length 不合法")
+        if declared_len < 0:
+            raise HTTPException(400, "Content-Length 不合法")
+        if declared_len > limit:
+            raise HTTPException(413, "事件请求体过大")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, "事件请求体过大")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post("/api/v1/events", status_code=202)
 async def record_event(request: Request, session: Session = Depends(db.get_db)):
     """统一事件协议：核心契约错误 400/413/429，其余恒 202（含忽略/去重）。"""
     main_mod = _main()
     settings = get_settings()
     main_mod._enforce_rate_limit(request, "events")
-    raw_body = await request.body()
-    if len(raw_body) > settings.events_max_body_bytes:
-        raise HTTPException(413, "事件请求体过大")
+    raw_body = await _read_limited_body(request, settings.events_max_body_bytes)
     try:
         body = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -62,7 +83,10 @@ def _require_admin(request: Request) -> None:
     if not settings.admin_token:
         raise HTTPException(503, "管理端未配置 ADMIN_TOKEN")
     token = request.headers.get("x-admin-token") or ""
-    if not token or not secrets.compare_digest(token, settings.admin_token):
+    # 字节常量时间比较：非 ASCII header 不会触发 TypeError/500
+    if not token or not secrets.compare_digest(
+        token.encode("utf-8"), settings.admin_token.encode("utf-8")
+    ):
         raise HTTPException(401, "管理口令不正确")
 
 
@@ -103,18 +127,32 @@ def admin_funnel(request: Request, session: Session = Depends(db.get_db)) -> dic
     if window_days < 1 or window_days > 30:
         raise HTTPException(400, "window_days 允许范围 1..30")
     daily = (params.get("daily") or "").strip().lower() in {"1", "true", "yes"}
+    filters = _filters(request)
     try:
-        return analytics_service.query_funnel(
+        result = analytics_service.query_funnel(
             session,
             date_from=date_from,
             date_to=date_to,
             window_days=window_days,
             min_cohort=settings.analytics_min_cohort_size,
-            filters=_filters(request),
+            filters=filters,
             daily=daily,
         )
     except analytics_service.AnalyticsQueryError as exc:
         raise HTTPException(400, str(exc)) from exc
+    record_admin_query(
+        session,
+        action="analytics.funnel",
+        token=request.headers.get("x-admin-token") or "",
+        params={
+            "date_from": date_from.isoformat(),
+            "date_to": date_to.isoformat(),
+            "window_days": window_days,
+            "daily": daily,
+            **{k: v for k, v in filters.items() if v},
+        },
+    )
+    return result
 
 
 @router.get("/api/v1/admin/analytics/summary")
@@ -122,13 +160,25 @@ def admin_summary(request: Request, session: Session = Depends(db.get_db)) -> di
     _require_admin(request)
     settings = get_settings()
     date_from, date_to = _date_range(request)
+    filters = _filters(request)
     try:
-        return analytics_service.query_summary(
+        result = analytics_service.query_summary(
             session,
             date_from=date_from,
             date_to=date_to,
             min_cohort=settings.analytics_min_cohort_size,
-            filters=_filters(request),
+            filters=filters,
         )
     except analytics_service.AnalyticsQueryError as exc:
         raise HTTPException(400, str(exc)) from exc
+    record_admin_query(
+        session,
+        action="analytics.summary",
+        token=request.headers.get("x-admin-token") or "",
+        params={
+            "date_from": date_from.isoformat(),
+            "date_to": date_to.isoformat(),
+            **{k: v for k, v in filters.items() if v},
+        },
+    )
+    return result

@@ -202,8 +202,11 @@ def test_event_job_association_ownership_and_legacy_auth(client, rental_payload)
     assert _db_rows()[-1].job_ref is None
     _events(client, {"name": "visit", "job_id": owned["job_id"]}, headers={"Authorization": "Bearer wrong"})
     assert _db_rows()[-1].job_ref is None
+    # track_id 是随机 128bit capability：匿名任务/有主任务均可凭 track_id 关联（无需 Bearer）
     _events(client, {"name": "visit", "track_id": owned["track_id"]})
-    assert _db_rows()[-1].job_ref is None
+    assert _db_rows()[-1].job_ref == owned["track_id"]
+    _events(client, {"name": "visit", "track_id": owned["track_id"]}, headers={"Authorization": "Bearer wrong"})
+    assert _db_rows()[-1].job_ref == owned["track_id"]
     _events(client, {"name": "visit", "track_id": owned["track_id"]}, headers={"Authorization": f"Bearer {owner_token}"})
     assert _db_rows()[-1].job_ref == owned["track_id"]
 
@@ -359,10 +362,12 @@ def _seed_funnel(now: dt.datetime | None = None):
 def test_admin_funnel_and_summary(client, settings_env):
     _seed_funnel()
     headers = {"X-Admin-Token": "test-admin"}
+    saved_k = settings_env.analytics_min_cohort_size
+    settings_env.analytics_min_cohort_size = 0
     r = client.get("/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&window_days=7&daily=1", headers=headers)
     assert r.status_code == 200, r.text
     data = r.json()
-    assert data["min_cohort_size"] == 5
+    assert data["min_cohort_size"] == 0
     assert [s["step"] for s in data["steps"]] == [
         "visit", "upload_start", "upload_success", "report_done", "paywall_view", "unlock",
     ]
@@ -376,23 +381,13 @@ def test_admin_funnel_and_summary(client, settings_env):
     assert data["daily"][0]["date"] == "2026-12-20"
     assert data["daily"][0]["visit_users"] == 6
 
-    # 过滤 utm_source=xiaohongshu -> 仅 u1,u2；样本 < 5 时按默认 K 抑制
+    # 过滤 utm_source=xiaohongshu -> 仅 u1,u2（K=0 可见）
     r = client.get(
         "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
         headers=headers,
     )
     assert r.status_code == 200
-    assert r.json()["steps"][0]["users"] is None  # 2 < K=5 抑制
-    saved_k = settings_env.analytics_min_cohort_size
-    settings_env.analytics_min_cohort_size = 0
-    try:
-        r = client.get(
-            "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
-            headers=headers,
-        )
-        assert r.json()["steps"][0]["users"] == 2
-    finally:
-        settings_env.analytics_min_cohort_size = saved_k
+    assert r.json()["steps"][0]["users"] == 2
 
     # 窗口过短：0 天不允许；window_days=1 仍命中（都在同日）
     r = client.get(
@@ -407,10 +402,26 @@ def test_admin_funnel_and_summary(client, settings_env):
     assert summary["total_events"] == 14
     assert summary["unique_users"] == 6
     assert summary["by_name"]["visit"]["users"] == 6
-    assert summary["by_name"]["unlock"]["users"] is None  # 1 < K=5 抑制
-    assert summary["by_name"]["unlock"]["suppressed"] is True
-    assert summary["suppressed_cells"] >= 1
     assert "anon_u1_0123456789ab" not in json.dumps(summary)
+    settings_env.analytics_min_cohort_size = saved_k
+    try:
+        # K=5：过滤后 2 人 < K 整组抑制
+        r = client.get(
+            "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20&utm_source=xiaohongshu",
+            headers=headers,
+        )
+        assert r.json()["steps"][0]["users"] is None
+        # 汇总：存在小样本桶时总计置空，防止差集反推；suppressed_users 去重计数
+        r = client.get("/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20", headers=headers)
+        summary = r.json()
+        assert summary["total_events"] is None and summary["unique_users"] is None
+        assert summary["totals_suppressed"] is True
+        assert summary["by_name"]["unlock"]["users"] is None  # 1 < K=5 抑制
+        assert summary["by_name"]["unlock"]["suppressed"] is True
+        assert summary["suppressed_cells"] >= 1
+        assert summary["suppressed_users"] == 6  # 去重用户数（所有小样本桶并集 u1..u6），非跨维度重复累加
+    finally:
+        settings_env.analytics_min_cohort_size = saved_k
 
 
 def test_admin_small_cohort_suppression(client, settings_env):
@@ -500,3 +511,170 @@ def test_event_error_isolation(client, settings_env, monkeypatch):
     job = _make_job(client)
     assert job["job_id"] and job["track_id"]
     assert calls["n"] >= 1
+
+
+# ── QA 回归（D1/D2/D3/D4/D5/D6/D7/D8/D12/D13/D14/D15） ──
+
+
+def test_qa_srv_prefix_top_level_props_and_unknown_bad_props(client):
+    # D3 客户端不得占用 srv: 前缀
+    r = _events(client, {"name": "visit", "event_id": "srv:unlock:abcdef0123456789abcdef0123456789"})
+    assert r.status_code == 400
+    assert _db_rows() == []
+    # D4 旧客户端顶层 props 白名单合并；显式 props 优先
+    r = _events(client, {
+        "name": "upload",
+        "path": "/upload",
+        "file_type": "pdf",
+        "size_kb": 12,
+        "mock": True,
+        "filename": "secret.pdf",
+        "props": {"scenario": "rental", "file_type": "docx"},
+    })
+    assert r.status_code == 202
+    row = _db_rows()[-1]
+    assert row.name == "upload_start"
+    assert row.props == {"scenario": "rental", "file_type": "docx", "size_kb": 12, "mock": True}
+    assert "filename" not in row.props
+    # D12 未知事件 + 非法 props 固定 202 ignored，不落库
+    r = _events(client, {"name": "never_seen", "props": {"a": {"b": 1}}})
+    assert r.status_code == 202 and r.json().get("ignored") is True
+    assert len(_db_rows()) == 1
+
+
+def test_qa_rate_limit_retry_after(client, monkeypatch):
+    from app import main as main_mod
+
+    monkeypatch.setitem(main_mod._RATE_LIMITS, "events", (1, 60.0))
+    assert _events(client, {"name": "visit"}).status_code == 202
+    r = _events(client, {"name": "visit"})
+    assert r.status_code == 429
+    assert int(r.headers.get("retry-after", "0")) >= 1
+
+
+def test_qa_funnel_cross_day_window_not_truncated(client, settings_env):
+    settings_env.analytics_min_cohort_size = 0
+    anon = "anon_crossday_0123456789"
+    base = dt.datetime(2026, 12, 10, 23, 0, 0)
+    for i, name in enumerate(["visit", "upload_start", "upload_success"]):
+        _insert_event(name=name, anon_id=anon, created_at=base + dt.timedelta(minutes=i * 10), event_id=f"evt_cd_{i}")
+    _insert_event(name="report_done", anon_id=anon, created_at=dt.datetime(2026, 12, 11, 1, 0, 0), event_id="evt_cd_report")
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-10&date_to=2026-12-10&window_days=7",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    assert r.status_code == 200
+    counts = {s["step"]: s["users"] for s in r.json()["steps"]}
+    assert counts["report_done"] == 1
+
+
+def test_qa_k_suppression_no_differencing(client, settings_env):
+    for i in range(3):
+        _insert_event(name="visit", anon_id=f"anon_small_{i:02d}_0123456789", created_at=dt.datetime(2026, 12, 20, 12, 0, 0), event_id=f"evt_small_{i}")
+    for i in range(7):
+        _insert_event(name="visit", anon_id=f"anon_big_{i:02d}_0123456789", created_at=dt.datetime(2026, 12, 21, 12, 0, 0), event_id=f"evt_big_{i}")
+    r = client.get(
+        "/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-21&daily=1",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    data = r.json()
+    # 12-20 小样本被抑制时整体/其他日汇总也不得泄露可差集反推的精确值
+    assert data["steps"][0]["users"] is None
+    assert data["suppressed"] is True
+    by_date = {d["date"]: d for d in data["daily"]}
+    assert by_date["2026-12-20"]["visit_users"] is None and by_date["2026-12-20"]["suppressed"] is True
+    assert by_date["2026-12-21"]["visit_users"] == 7  # 单独 >=K 的日可见，但整体已置空无法差集反推小样本日
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["totals_suppressed"] is True
+    assert s["total_events"] is None and s["unique_users"] is None
+
+
+def test_qa_admin_audit_and_no_store(client):
+    _seed_funnel()
+    h = {"X-Admin-Token": "test-admin"}
+    r = client.get("/api/v1/admin/analytics/funnel?date_from=2026-12-20&date_to=2026-12-20", headers=h)
+    assert r.status_code == 200
+    assert r.headers.get("cache-control") == "no-store"
+    r = client.get("/api/v1/admin/analytics/funnel?date_from=2026-13-01", headers=h)
+    assert r.status_code == 400
+    assert r.headers.get("cache-control") == "no-store"
+    from app import db
+    from app.analytics_audit import AnalyticsAuditLog
+
+    with db.get_session_factory()() as session:
+        rows = session.query(AnalyticsAuditLog).all()
+        assert any(row.action == "analytics.funnel" for row in rows)
+        assert all("test-admin" not in row.params and "test-admin" not in row.actor_hash for row in rows)
+        assert all(len(row.actor_hash) == 16 for row in rows)
+
+
+def test_qa_delete_and_expire_clear_event_job_ref(client, settings_env):
+    from app import db
+    from app.models import Event, Job
+    from app.services.pipeline import cleanup_expired
+
+    job = _make_job(client)
+    track_id = job["track_id"]
+    assert any(r.job_ref == track_id for r in _db_rows())
+    assert client.delete(f"/api/v1/jobs/{job['job_id']}").status_code == 200
+    assert all(r.job_ref != track_id for r in _db_rows())
+
+    job2 = _make_job(client)
+    track2 = job2["track_id"]
+    with db.get_session_factory()() as session:
+        row = session.query(Job).filter(Job.id == job2["job_id"]).one()
+        row.expires_at = dt.datetime(2020, 1, 1)
+        session.commit()
+    cleanup_expired(settings_env)
+    with db.get_session_factory()() as session:
+        assert session.query(Event).filter(Event.job_ref == track2).count() == 0
+
+
+def test_qa_real_web_flow_headers_and_event_order(client, settings_env):
+    """模拟真实 Web：先 upload_start，再带 X-CG 匿名头创建任务，服务端权威事件可归因且漏斗完整。"""
+    settings_env.analytics_min_cohort_size = 0
+    anon = "anon_" + "a" * 32
+    sess = "sess_" + "b" * 24
+    t0 = dt.datetime.utcnow() - dt.timedelta(seconds=2)
+    assert _events(client, {
+        "name": "visit", "anon_id": anon, "session_id": sess,
+        "occurred_at": (t0 - dt.timedelta(seconds=1)).isoformat() + "Z",
+    }).status_code == 202
+    assert _events(client, {
+        "name": "upload_start", "anon_id": anon, "session_id": sess,
+        "props": {"file_type": "text/plain", "size_kb": 1},
+        "occurred_at": t0.isoformat() + "Z",
+    }).status_code == 202
+    payload = json.dumps({"blocks": [{"page_no": 1, "text": "第一条 租赁期限：一年。\n第二条 押金：5000元不予退还。"}], "filename": "a.txt"})
+    created = client.post(
+        "/api/v1/jobs",
+        data={"text_payload": payload},
+        headers={"X-CG-Anon-Id": anon, "X-CG-Session-Id": sess},
+    )
+    assert created.status_code == 202
+    job = created.json()
+    assert _events(client, {
+        "name": "paywall_view", "anon_id": anon, "session_id": sess, "track_id": job["track_id"],
+        "occurred_at": dt.datetime.utcnow().isoformat() + "Z",
+    }).status_code == 202
+    assert client.post(f"/api/v1/jobs/{job['job_id']}/mock-pay").status_code == 200
+    # 权威事件 anon_id 来自任务匿名头
+    server_rows = [r for r in _db_rows() if r.job_ref == job["track_id"] and r.source != "unknown"]
+    assert any(r.name == "upload_success" and r.anon_id == anon for r in server_rows)
+    assert any(r.name == "report_done" and r.anon_id == anon for r in server_rows)
+    assert any(r.name == "unlock" and r.anon_id == anon for r in server_rows)
+    today = dt.datetime.utcnow().date().isoformat()
+    r = client.get(
+        f"/api/v1/admin/analytics/funnel?date_from={today}&date_to={today}&window_days=7",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    assert r.status_code == 200, r.text
+    counts = {s["step"]: s["users"] for s in r.json()["steps"]}
+    assert counts == {
+        "visit": 1, "upload_start": 1, "upload_success": 1,
+        "report_done": 1, "paywall_view": 1, "unlock": 1,
+    }

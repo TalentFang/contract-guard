@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 
 from sqlalchemy import create_engine, delete, event, func, inspect, text, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -18,6 +20,57 @@ class Base(DeclarativeBase):
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 _engine_url: str | None = None
+
+# M2 迁移串行化锁：PostgreSQL 使用会话级 advisory lock；SQLite 使用进程内锁 + 文件锁。
+_M2_INIT_LOCK_KEY = 0x4D32414E
+_sqlite_init_thread_lock = threading.Lock()
+
+
+@contextmanager
+def _migration_lock(engine: Engine):
+    """跨进程串行化 create_all + 补列/回填/历史清理，避免并发竞态。"""
+    if engine.dialect.name == "postgresql":
+        lock_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        locked = False
+        try:
+            lock_conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": _M2_INIT_LOCK_KEY})
+            locked = True
+            yield
+        finally:
+            if locked:
+                try:
+                    lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": _M2_INIT_LOCK_KEY}
+                    )
+                except Exception:  # noqa: BLE001 —— 连接关闭自动释放
+                    pass
+            lock_conn.close()
+        return
+
+    db_path = engine.url.database
+    if engine.dialect.name == "sqlite" and db_path and db_path not in (":memory:", ""):
+        lock_path = f"{db_path}.init.lock"
+        with _sqlite_init_thread_lock:
+            fh = open(lock_path, "a+")
+            fcntl_mod = None
+            try:
+                try:
+                    import fcntl as fcntl_mod  # type: ignore[no-redef]
+                    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX)
+                except ImportError:
+                    fcntl_mod = None
+                yield
+            finally:
+                if fcntl_mod is not None:
+                    try:
+                        fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_UN)
+                    except Exception:  # noqa: BLE001
+                        pass
+                fh.close()
+        return
+
+    with _sqlite_init_thread_lock:
+        yield
 
 
 def _make_engine(url: str) -> Engine:
@@ -92,7 +145,7 @@ def _run_light_migrations(engine: Engine) -> None:
                     conn.execute(
                         text("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
                     )
-            except (OperationalError, ProgrammingError):
+            except (OperationalError, ProgrammingError, IntegrityError):
                 # 多进程同时启动（api + worker）时可能并发补列；确认列已存在则视为成功
                 inspector = inspect(engine)
                 columns = {c["name"] for c in inspector.get_columns("jobs")}
@@ -120,7 +173,7 @@ def _run_light_migrations(engine: Engine) -> None:
                     conn.execute(
                         text(f"ALTER TABLE {table} ALTER COLUMN code TYPE VARCHAR(64)")
                     )
-            except (OperationalError, ProgrammingError):
+            except (OperationalError, ProgrammingError, IntegrityError):
                 # 多进程并发迁移：事务已回滚，重新用新连接确认列已扩宽则视为成功
                 fresh = {
                     c["name"]: c for c in inspect(engine).get_columns(table)
@@ -156,7 +209,7 @@ def _add_column(engine: Engine, table: str, column: str, ddl: str) -> None:
     try:
         with engine.begin() as conn:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
-    except (OperationalError, ProgrammingError):
+    except (OperationalError, ProgrammingError, IntegrityError):
         fresh = {c["name"] for c in inspect(engine).get_columns(table)}
         if column not in fresh:
             raise
@@ -167,7 +220,7 @@ def _create_index(engine: Engine, sql: str) -> None:
     try:
         with engine.begin() as conn:
             conn.execute(text(sql))
-    except (OperationalError, ProgrammingError):
+    except (OperationalError, ProgrammingError, IntegrityError):
         # 多进程并发建索引/索引已存在：重新查询确认后忽略
         name = sql.split("INDEX IF NOT EXISTS", 1)[1].strip().split()[0]
         if not any(ix.get("name") == name for ix in inspect(engine).get_indexes(
@@ -234,16 +287,26 @@ def _run_analytics_migrations(engine: Engine) -> None:
         for (job_id,) in rows:
             for _ in range(5):
                 candidate = _secrets.token_hex(16)
-                exists = conn.execute(
-                    text("SELECT 1 FROM jobs WHERE analytics_id = :candidate"),
-                    {"candidate": candidate},
-                ).first()
-                if exists is None:
-                    conn.execute(
-                        text("UPDATE jobs SET analytics_id = :candidate WHERE id = :id"),
-                        {"candidate": candidate, "id": job_id},
-                    )
-                    break
+                try:
+                    with conn.begin_nested():
+                        result = conn.execute(
+                            text(
+                                "UPDATE jobs SET analytics_id = :candidate "
+                                "WHERE id = :id AND analytics_id IS NULL"
+                            ),
+                            {"candidate": candidate, "id": job_id},
+                        )
+                    if result.rowcount:
+                        break
+                    # 另一进程已回填：幂等跳过
+                    if conn.execute(
+                        text("SELECT 1 FROM jobs WHERE id = :id AND analytics_id IS NOT NULL"),
+                        {"id": job_id},
+                    ).first():
+                        break
+                except IntegrityError:
+                    # 唯一冲突：换随机候选重试
+                    continue
     _create_index(
         engine, "CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_analytics_id ON jobs (analytics_id)"
     )
@@ -270,7 +333,10 @@ def _run_analytics_migrations(engine: Engine) -> None:
                 )
             )
             conn.execute(
-                text("INSERT INTO schema_migrations (name, applied_at) VALUES (:name, :at)"),
+                text(
+                    "INSERT INTO schema_migrations (name, applied_at) VALUES (:name, :at) "
+                    "ON CONFLICT (name) DO NOTHING"
+                ),
                 {"name": marker, "at": dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)},
             )
 
@@ -279,11 +345,12 @@ def init_db(url: str | None = None) -> None:
     """建表 + 轻量补列迁移（MVP 阶段不引入 Alembic）。"""
     if url is not None:
         configure(url)
-    from . import models  # noqa: F401  确保模型已注册
+    from . import analytics_audit, models  # noqa: F401  确保模型已注册
 
     engine = get_engine()
-    Base.metadata.create_all(bind=engine)
-    _run_light_migrations(engine)
+    with _migration_lock(engine):
+        Base.metadata.create_all(bind=engine)
+        _run_light_migrations(engine)
 
 
 def get_db() -> Iterator[Session]:

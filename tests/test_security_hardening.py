@@ -383,7 +383,7 @@ def test_event_props_validation(client):
         {f"k{i}": "x" * 100 for i in range(10)},
     ]
     for props in bad_payloads:
-        resp = client.post("/api/v1/events", json={"name": "test", "props": props})
+        resp = client.post("/api/v1/events", json={"name": "visit", "props": props})
         assert resp.status_code == 400, props  # M2 统一协议：核心字段错误 400（旧为 422）
     ok = client.post("/api/v1/events", json={"name": "test", "props": {"files": 2, "ok": True}})
     assert ok.status_code == 202

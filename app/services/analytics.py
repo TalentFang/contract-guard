@@ -18,7 +18,7 @@ import uuid
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -290,8 +290,37 @@ def validate_client_payload(body: Any) -> dict[str, Any]:
     if event_id is not None:
         if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
             raise ClientEventValidationError("event_id 格式不正确")
+        # 服务端权威事件使用 srv: 命名空间，客户端不得预占/伪造（防止吞掉 unlock/report_done）
+        if event_id.lower().startswith("srv:"):
+            raise ClientEventValidationError("event_id 使用了保留前缀")
+
+    # 未知/忽略事件固定 202 ignored：在 props/utm 结构校验前短路，不因脏 props 返回 400。
+    _mapped, _extra, _ignored = map_event_name(name)
+    if _ignored:
+        return {
+            "name": name,
+            "event_id": event_id,
+            "ignored": True,
+            "props": {},
+            "dropped_props": 0,
+            "utm_obj": {},
+            "occurred_at": None,
+            "job_id": None,
+            "track_id": None,
+            "body": body,
+        }
+
+    raw_props = body.get("props")
+    if raw_props is not None and not isinstance(raw_props, dict):
+        raise ClientEventValidationError("props 必须是对象")
+    # 旧客户端/旧 Web 缓存把白名单 props 放在顶层（如 file_type/size_kb/mock），按白名单合并入 props；
+    # 显式 props 优先，顶层仅补齐未出现的键。
+    merged_props: dict[str, Any] = dict(raw_props or {})
+    for key in PROPS_ALLOWED:
+        if key not in merged_props and key in body:
+            merged_props[key] = body[key]
     try:
-        props, dropped = sanitize_props(body.get("props"))
+        props, dropped = sanitize_props(merged_props)
     except ValueError as exc:
         raise ClientEventValidationError(str(exc)) from exc
 
@@ -381,6 +410,8 @@ def extract_utm(body: dict[str, Any], utm_obj: dict[str, Any]) -> dict[str, str 
         short = key.removeprefix("utm_")
         raw = body.get(key)
         if raw is None:
+            raw = utm_obj.get(key)
+        if raw is None:
             raw = utm_obj.get(short)
         out[key] = normalize_utm(raw, limit)
     return out
@@ -403,17 +434,21 @@ def find_associated_job(
 ) -> Job | None:
     """定位并校验任务归属（不泄露枚举）；无权限/不存在/异常统一返回 None。"""
     try:
-        job: Job | None = None
+        # 新 SDK（决定 A）：track_id 是随机 128bit capability，匹配即关联，不要求 Bearer。
+        if track_id:
+            matched = session.scalar(select(Job).where(Job.analytics_id == track_id))
+            if matched is not None:
+                return matched
+        # 旧客户端：job_id 路径仍做可选 Authorization 归属校验；无权限/不存在统一 None。
         if job_id:
             job = session.get(Job, job_id)
-        if job is None and track_id:
-            job = session.scalar(select(Job).where(Job.analytics_id == track_id))
-        if job is None:
-            return None
-        if job.user_id:
-            if not user_id or job.user_id != user_id:
+            if job is None:
                 return None
-        return job
+            if job.user_id:
+                if not user_id or job.user_id != user_id:
+                    return None
+            return job
+        return None
     except Exception:  # noqa: BLE001
         return None
 
@@ -482,6 +517,7 @@ def record_server_event(session: Session, job: Job | None, name: str, props: dic
         anon_id=normalize_anon_id(job.anon_id),
         session_id=normalize_anon_id(job.session_id),
         job_ref=job.analytics_id,
+        occurred_at=utcnow(),
         props=props or {},
     )
     return store_event_isolated(session, event)
@@ -496,7 +532,7 @@ def store_client_event(
 ) -> tuple[bool, bool]:
     """落库一条客户端事件，返回 (stored, ignored)。业务上恒返回 202。"""
     name, extra_step, ignored = map_event_name(parsed["name"])
-    if ignored or name is None:
+    if ignored or parsed.get("ignored") or name is None:
         return False, True
     body = parsed["body"]
     job = find_associated_job(
@@ -541,6 +577,17 @@ def store_client_event(
 # ── 留存清理（180 天，幂等分批） ──
 
 
+def scrub_event_refs(session: Session, track_ids: list[str]) -> int:
+    """任务删除/过期时清除事件中的任务关联键（job_ref），保留匿名聚合事件本身。"""
+    ids = [tid for tid in track_ids if tid]
+    if not ids:
+        return 0
+    result = session.execute(
+        update(Event).where(Event.job_ref.in_(ids)).values(job_ref=None)
+    )
+    return int(result.rowcount or 0)
+
+
 def cleanup_expired_events(settings=None) -> int:
     """删除 created_at 早于 now - EVENT_RETENTION_DAYS 的事件，返回删除条数。
 
@@ -568,9 +615,9 @@ def cleanup_expired_events(settings=None) -> int:
                 ]
                 if not ids:
                     break
-                session.execute(delete(Event).where(Event.id.in_(ids)))
+                result = session.execute(delete(Event).where(Event.id.in_(ids)))
                 session.commit()
-                removed += len(ids)
+                removed += int(result.rowcount or 0)
                 consecutive_errors = 0
         except OperationalError:
             # SQLite busy / 表未就绪等瞬时错误：有限重试，避免后台线程死循环
@@ -647,29 +694,33 @@ def _compute_funnel(
     events: list[Event],
     *,
     window_days: int,
-    day_start: dt.date | None = None,
-    day_end: dt.date | None = None,
+    visit_from: dt.date | None = None,
+    visit_to: dt.date | None = None,
     min_cohort: int = 0,
 ) -> dict[str, Any]:
-    """按用户计算单调漏斗；day_start 用于日队列（仅统计该日首次 visit 及之后窗口事件）。"""
+    """按用户计算单调漏斗；visit_from/visit_to 限定队列首访日期，后续步骤可在 window_days 内跨出查询区间。"""
     by_user: dict[str, list[Event]] = {}
     for e in events:
         if e.anon_id:
             by_user.setdefault(e.anon_id, []).append(e)
+    def _event_time(e: Event) -> dt.datetime:
+        # 统一按事件发生时间排序：客户端 occurred_at 使 upload_start 先于服务端 upload_success，
+        # 避免异步上报到达顺序导致漏斗断链；服务端权威事件在写入时也记录 occurred_at。
+        return e.occurred_at or e.created_at
+
     for items in by_user.values():
-        items.sort(key=lambda e: (e.created_at, e.id or 0))
+        items.sort(key=lambda e: (_event_time(e), e.id or 0))
 
     visits: dict[str, dt.datetime] = {}
     for anon_id, items in by_user.items():
         visit_events = [e for e in items if e.name == "visit"]
         if not visit_events:
             continue
-        first_visit = visit_events[0].created_at
-        if day_start is not None:
-            if first_visit.date() != day_start:
-                continue
-            if day_end is not None and first_visit.date() > day_end:
-                continue
+        first_visit = _event_time(visit_events[0])
+        if visit_from is not None and first_visit.date() < visit_from:
+            continue
+        if visit_to is not None and first_visit.date() > visit_to:
+            continue
         visits[anon_id] = first_visit
 
     visit_users = len(visits)
@@ -692,22 +743,27 @@ def _compute_funnel(
         for step, _label in FUNNEL_STEPS[1:]:
             candidates = [
                 e for e in items
-                if e.name == step and prev_time <= e.created_at <= deadline
+                if e.name == step and prev_time <= _event_time(e) <= deadline
             ]
             if not candidates:
                 break
-            prev_time = candidates[0].created_at
+            prev_time = _event_time(candidates[0])
             reached[step].add(anon_id)
 
     steps: list[dict[str, Any]] = []
     suppressed_cells = 0
     suppressed_visit_users = 0
+    # K 抑制：首访 cohort 小样本整组抑制；任一后续步骤人数落在 (0,K) 也整组抑制，
+    # 避免小步骤被直接读出或用可见步骤/总计做差集反推。
     suppress_all = 0 < visit_users < min_cohort
-    prev_count = visit_users
-    for step, label in FUNNEL_STEPS:
-        count = len(reached[step])
-        raw = raw_users.get(step, 0)
-        if suppress_all:
+    if not suppress_all and min_cohort > 0:
+        for step, _label in FUNNEL_STEPS[1:]:
+            c = len(reached[step])
+            if 0 < c < min_cohort:
+                suppress_all = True
+                break
+    if suppress_all:
+        for step, label in FUNNEL_STEPS:
             steps.append(
                 {
                     "step": step,
@@ -719,7 +775,20 @@ def _compute_funnel(
                     "suppressed": True,
                 }
             )
-            continue
+        suppressed_cells = len(FUNNEL_STEPS)
+        suppressed_visit_users = visit_users
+        return {
+            "visit_users": None,
+            "raw_visit_users": visit_users,
+            "steps": steps,
+            "suppressed": True,
+            "suppressed_cells": suppressed_cells,
+            "suppressed_visit_users": suppressed_visit_users,
+        }
+    prev_count = visit_users
+    for step, label in FUNNEL_STEPS:
+        count = len(reached[step])
+        raw = raw_users.get(step, 0)
         steps.append(
             {
                 "step": step,
@@ -732,14 +801,13 @@ def _compute_funnel(
             }
         )
         prev_count = count
-    if suppress_all:
-        suppressed_cells += len(FUNNEL_STEPS)
-        suppressed_visit_users += visit_users
     return {
         "visit_users": visit_users,
+        "raw_visit_users": visit_users,
         "steps": steps,
-        "suppressed_cells": suppressed_cells,
-        "suppressed_visit_users": suppressed_visit_users,
+        "suppressed": False,
+        "suppressed_cells": 0,
+        "suppressed_visit_users": 0,
     }
 
 
@@ -758,7 +826,8 @@ def query_funnel(
     if (date_to - date_from).days + 1 > 180:
         raise AnalyticsQueryError("查询区间不能超过 180 天")
     start = dt.datetime.combine(date_from, dt.time.min)
-    end = dt.datetime.combine(date_to + dt.timedelta(days=1), dt.time.min)
+    # 查询事件范围向右延伸 window_days：队列首访在 [date_from, date_to]，后续转化允许跨出 date_to。
+    end = dt.datetime.combine(date_to + dt.timedelta(days=window_days + 1), dt.time.min)
     events = (
         session.query(Event)
         .filter(Event.created_at >= start, Event.created_at < end)
@@ -766,41 +835,68 @@ def query_funnel(
         .all()
     )
     events = _filter_events(events, filters)
-    overall = _compute_funnel(events, window_days=window_days, min_cohort=min_cohort)
+    overall = _compute_funnel(
+        events,
+        window_days=window_days,
+        visit_from=date_from,
+        visit_to=date_to,
+        min_cohort=min_cohort,
+    )
     result: dict[str, Any] = {
         "range": {"from": date_from.isoformat(), "to": date_to.isoformat()},
         "window_days": window_days,
         "filters": {k: v for k, v in filters.items() if v},
         "min_cohort_size": min_cohort,
+        "visit_users": overall["visit_users"],
         "steps": overall["steps"],
+        "suppressed": overall["suppressed"],
         "suppressed_cells": overall["suppressed_cells"],
         "suppressed_visit_users": overall["suppressed_visit_users"],
     }
     if daily:
         days: list[dict[str, Any]] = []
-        total_suppressed_cells = overall["suppressed_cells"]
-        total_suppressed_users = overall["suppressed_visit_users"]
+        total_suppressed_cells = 0
+        total_suppressed_users = 0
+        any_day_suppressed = False
         cursor = date_from
         while cursor <= date_to:
             cohort = _compute_funnel(
                 events,
                 window_days=window_days,
-                day_start=cursor,
-                day_end=date_to,
+                visit_from=cursor,
+                visit_to=cursor,
                 min_cohort=min_cohort,
             )
             days.append(
                 {
                     "date": cursor.isoformat(),
-                    "visit_users": None if 0 < cohort["visit_users"] < min_cohort else cohort["visit_users"],
+                    "visit_users": cohort["visit_users"],
                     "steps": cohort["steps"],
-                    "suppressed": 0 < cohort["visit_users"] < min_cohort,
+                    "suppressed": cohort["suppressed"],
                 }
             )
+            if cohort["suppressed"]:
+                any_day_suppressed = True
             total_suppressed_cells += cohort["suppressed_cells"]
             total_suppressed_users += cohort["suppressed_visit_users"]
             cursor += dt.timedelta(days=1)
         result["daily"] = days
+        if any_day_suppressed:
+            # 互补抑制：任一日队列被抑制时，整体漏斗也整体置空，防止“整体 - 可见日”差集反推。
+            result["visit_users"] = None
+            result["suppressed"] = True
+            result["steps"] = [
+                {
+                    "step": step,
+                    "label": label,
+                    "users": None,
+                    "raw_users": None,
+                    "conversion_from_visit": None,
+                    "conversion_from_prev": None,
+                    "suppressed": True,
+                }
+                for step, label in FUNNEL_STEPS
+            ]
         result["suppressed_cells"] = total_suppressed_cells
         result["suppressed_visit_users"] = total_suppressed_users
     return result
@@ -829,15 +925,16 @@ def query_summary(
     events = _filter_events(events, filters)
 
     suppressed_cells = 0
-    suppressed_users = 0
+    suppressed_users_set: set[str] = set()
 
     def _bucket(rows: list[Event]) -> dict[str, Any]:
-        nonlocal suppressed_cells, suppressed_users
+        nonlocal suppressed_cells
         count = len(rows)
-        users = len({e.anon_id for e in rows if e.anon_id})
+        user_ids = {e.anon_id for e in rows if e.anon_id}
+        users = len(user_ids)
         if 0 < users < min_cohort:
             suppressed_cells += 1
-            suppressed_users += users
+            suppressed_users_set.update(user_ids)
             return {"events": None, "users": None, "suppressed": True}
         return {"events": count, "users": users, "suppressed": False}
 
@@ -864,15 +961,18 @@ def query_summary(
                 **bucket,
             }
         )
+    # 互补抑制：任一分桶被抑制时，顶层总计置空，防止“总计 - 可见桶”差集反推出小样本桶。
+    totals_suppressed = suppressed_cells > 0
     return {
         "range": {"from": date_from.isoformat(), "to": date_to.isoformat()},
         "filters": {k: v for k, v in filters.items() if v},
         "min_cohort_size": min_cohort,
-        "total_events": len(events),
-        "unique_users": len({e.anon_id for e in events if e.anon_id}),
+        "total_events": None if totals_suppressed else len(events),
+        "unique_users": None if totals_suppressed else len({e.anon_id for e in events if e.anon_id}),
+        "totals_suppressed": totals_suppressed,
         "by_name": by_name,
         "by_source": by_source,
         "top_utm": top_utm,
         "suppressed_cells": suppressed_cells,
-        "suppressed_users": suppressed_users,
+        "suppressed_users": len(suppressed_users_set),
     }

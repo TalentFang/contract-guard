@@ -174,6 +174,8 @@ def create_app() -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        if request.url.path.startswith("/api/v1/admin/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     _register_routes(app)
@@ -324,7 +326,8 @@ def _enforce_rate_limit(request: Request, bucket: str) -> None:
         _prune_rate_hits(now)
         hits = [t for t in _RATE_HITS.get(key, []) if t > now - window]
         if len(hits) >= limit:
-            raise HTTPException(429, _RATE_MESSAGE)
+            retry_after = max(1, int(window - (now - hits[0])) + 1)
+            raise HTTPException(429, _RATE_MESSAGE, headers={"Retry-After": str(retry_after)})
         hits.append(now)
         _RATE_HITS[key] = hits
 
@@ -910,6 +913,10 @@ def _register_routes(app: FastAPI) -> None:
         user = _optional_user(request, session)
         _authorize_job(job, user)
         paths = _job_paths(job)
+        if job.analytics_id:
+            from .services.analytics import scrub_event_refs
+
+            scrub_event_refs(session, [job.analytics_id])
         session.delete(job)
         session.commit()
         _cleanup_paths(paths)

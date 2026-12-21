@@ -528,6 +528,11 @@ def cleanup_expired(settings: Settings | None = None) -> int:
             )
             .all()
         )
+        track_ids = [job.analytics_id for job in jobs if job.analytics_id]
+        if track_ids:
+            from .analytics import scrub_event_refs
+
+            scrub_event_refs(session, track_ids)
         for job in jobs:
             _remove_files(_job_paths(job))
             session.delete(job)
@@ -539,5 +544,11 @@ def cleanup_expired(settings: Settings | None = None) -> int:
 def cleanup_events(settings: Settings | None = None) -> int:
     """与过期任务清理协同：清理超过 EVENT_RETENTION_DAYS 的事件（幂等分批）。"""
     from .analytics import cleanup_expired_events
+    from ..analytics_audit import cleanup_expired_audits
 
-    return cleanup_expired_events(settings)
+    removed = cleanup_expired_events(settings)
+    try:
+        cleanup_expired_audits(settings)
+    except Exception:  # noqa: BLE001 —— 审计清理失败不影响事件清理
+        pass
+    return removed
