@@ -380,14 +380,24 @@ def _valid_extension_origin(origin: str, settings) -> bool:
     chrome-extension ID 固定 32 位 a-p；moz-extension 为 UUID。
     若配置 ANALYTICS_EXTENSION_IDS（逗号分隔），则仅这些 ID 记为 extension。
     """
-    parsed = urlsplit(origin)
+    if not origin or origin != origin.strip():
+        return False
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    # Origin 必须是纯 scheme://host，不允许 path/query/fragment/userinfo/port。
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return False
+    host = parsed.netloc.lower()
     if parsed.scheme == "chrome-extension":
-        host = parsed.netloc.lower()
-        if not parsed.path and re.fullmatch(r"[a-p]{32}", host) is None:
+        if re.fullmatch(r"[a-p]{32}", host) is None:
             return False
     elif parsed.scheme == "moz-extension":
-        host = parsed.netloc.lower()
-        if not parsed.path and re.fullmatch(r"[0-9a-f-]{36}", host) is None:
+        if re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            host,
+        ) is None:
             return False
     else:
         return False
@@ -967,10 +977,12 @@ def query_summary(
 
     by_name = {name: _bucket(rows) for name, rows in sorted(by_name_rows.items())}
     by_source = {src: _bucket(rows) for src, rows in sorted(by_source_rows.items())}
+    # 全量 UTM 桶（不做 top-N 截断）：若只返回前 N，小样本尾部桶既不计入抑制，
+    # 又可通过 total - 可见桶之和反推，因此这里返回并参与抑制计算所有桶。
     top_utm = []
     for (source, medium, campaign), rows in sorted(
         utm_rows.items(), key=lambda kv: (-len(kv[1]), kv[0])
-    )[:10]:
+    ):
         bucket = _bucket(rows)
         top_utm.append(
             {
@@ -980,8 +992,69 @@ def query_summary(
                 **bucket,
             }
         )
-    # 互补抑制：任一分桶被抑制时，顶层总计置空，防止“总计 - 可见桶”差集反推出小样本桶。
-    totals_suppressed = suppressed_cells > 0
+
+    # 联合抑制（全表互补）：只要任一分桶落在 (0,K)，或任意两个不同维度单元
+    # （总量 / by_name / by_source / top_utm）的可见计数差落在 (0,K)，就整表置空。
+    # 原因：即使每个可见桶都 >= K，跨维度相减仍可能还原出 <K 的重叠子集
+    # （例如 by_name.visit=10 与 by_source.web=7 相差 3 人）。
+    def _diff_leaks(values: list[int], k: int) -> bool:
+        for i in range(len(values)):
+            for j in range(i + 1, len(values)):
+                diff = abs(values[i] - values[j])
+                if 0 < diff < k:
+                    return True
+        return False
+
+    joint_suppression = suppressed_cells > 0
+    if min_cohort > 0 and not joint_suppression:
+        metric_groups: list[list[int]] = [
+            [len(events), len({e.anon_id for e in events if e.anon_id})]
+        ]
+        group_metrics: list[list[int]] = []
+        for buckets in (by_name.values(), by_source.values(), top_utm):
+            vals: list[int] = []
+            for b in buckets:
+                vals.extend([b["events"], b["users"]])
+            group_metrics.append(vals)
+        # 跨维度比较：把总量组与每一个维度组互相比较；不同维度组之间也互相比较
+        flat_groups = [metric_groups[0]] + group_metrics
+        for i in range(len(flat_groups)):
+            for j in range(i + 1, len(flat_groups)):
+                if _diff_leaks(flat_groups[i] + flat_groups[j], min_cohort):
+                    # 仅当差异来自跨组时才算泄漏；同组内部差集不会还原独立小样本桶
+                    for a in flat_groups[i]:
+                        for b in flat_groups[j]:
+                            if 0 < abs(a - b) < min_cohort:
+                                joint_suppression = True
+                                break
+                        if joint_suppression:
+                            break
+                if joint_suppression:
+                    break
+            if joint_suppression:
+                break
+        # 同一总量/桶同时含 events 与 users 两组指标，组内 events 与 users 差本身
+        # 不代表跨维度；因此上面的跨组检查已覆盖不同维度；若仍需跨指标比较（events vs users
+        # 不构成小样本人数）不影响 K 隐私目标。
+
+    total_cells = len(by_name) + len(by_source) + len(top_utm)
+    if joint_suppression:
+        def _null_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+            return {"events": None, "users": None, "suppressed": True}
+
+        by_name = {k: _null_bucket(v) for k, v in by_name.items()}
+        by_source = {k: _null_bucket(v) for k, v in by_source.items()}
+        top_utm = [
+            {
+                "utm_source": b["utm_source"],
+                "utm_medium": b["utm_medium"],
+                "utm_campaign": b["utm_campaign"],
+                **_null_bucket(b),
+            }
+            for b in top_utm
+        ]
+        suppressed_cells = total_cells
+    totals_suppressed = joint_suppression
     return {
         "range": {"from": date_from.isoformat(), "to": date_to.isoformat()},
         "filters": {k: v for k, v in filters.items() if v},
@@ -989,6 +1062,7 @@ def query_summary(
         "total_events": None if totals_suppressed else len(events),
         "unique_users": None if totals_suppressed else len({e.anon_id for e in events if e.anon_id}),
         "totals_suppressed": totals_suppressed,
+        "joint_suppression": joint_suppression,
         "by_name": by_name,
         "by_source": by_source,
         "top_utm": top_utm,

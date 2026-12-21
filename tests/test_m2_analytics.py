@@ -167,6 +167,20 @@ def test_source_derivation_and_spoof(client, settings_env):
     assert _db_rows()[-1].source == "unknown"
     _events(client, {"name": "visit"}, headers={"Origin": "chrome-extension://" + "b" * 32})
     assert _db_rows()[-1].source == "extension"
+    # P2 回归：带 path/query/fragment 或非法 moz UUID 的 Origin 不得记为 extension
+    for bad_origin in (
+        "chrome-extension://" + "a" * 32 + "/x",
+        "chrome-extension://" + "a" * 32 + "?x=1",
+        "chrome-extension://" + "a" * 32 + "#frag",
+        "chrome-extension://user@" + "a" * 32,
+        "moz-extension://zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+        "moz-extension://123e4567-e89b-12d3-a456-426614174000/foo",
+    ):
+        _events(client, {"name": "visit"}, headers={"Origin": bad_origin})
+        assert _db_rows()[-1].source == "unknown", f"非法 extension Origin 应记 unknown: {bad_origin}"
+    valid_moz = "moz-extension://123e4567-e89b-12d3-a456-426614174000"
+    _events(client, {"name": "visit"}, headers={"Origin": valid_moz})
+    assert _db_rows()[-1].source == "extension"
     settings_env.analytics_extension_ids = "b" * 32
     try:
         _events(client, {"name": "visit"}, headers={"Origin": valid_ext})
@@ -793,9 +807,119 @@ def test_qa_summary_k_suppression_no_exact_small_counts(client, settings_env):
     s = r.json()
     assert s["totals_suppressed"] is True
     assert s["total_events"] is None and s["unique_users"] is None
+    assert s["joint_suppression"] is True
     assert s["by_source"]["miniprogram"]["users"] is None and s["by_source"]["miniprogram"]["suppressed"] is True
-    assert s["by_source"]["web"]["users"] == 7
+    # 联合抑制：存在小桶时所有维度均置空，避免 by_name.visit=10 - by_source.web=7 反推 3 人
+    assert s["by_source"]["web"]["users"] is None and s["by_source"]["web"]["suppressed"] is True
+    assert s["by_name"]["visit"]["users"] is None and s["by_name"]["visit"]["events"] is None
+    assert s["suppressed_cells"] >= 1
     assert "suppressed_users" not in s
     assert "suppressed_visit_users" not in s
+
+
+def test_qa_summary_all_utm_buckets_no_topn_truncation_leak(client, settings_env):
+    # 10 个 5 人大 UTM 桶 + 第 11 个 2 人小尾部桶：
+    # 若 top_utm 仅返回前 10，则 total_events(52) - top_utm 可见和(50) 可反推小桶 2 人。
+    base = dt.datetime(2026, 12, 20, 9, 0, 0)
+    seq = 0
+    for b in range(10):
+        for u in range(5):
+            _insert_event(
+                name="visit",
+                anon_id=f"anon_ut{b:02d}_{u:02d}_0123456789",
+                created_at=base + dt.timedelta(seconds=seq),
+                event_id=f"evt_ut_{b}_{u}",
+                source="web",
+                utm_source=f"src{b:02d}",
+            )
+            seq += 1
+    for u in range(2):
+        _insert_event(
+            name="visit",
+            anon_id=f"anon_ut_tail_{u}_0123456789",
+            created_at=base + dt.timedelta(seconds=seq),
+            event_id=f"evt_ut_tail_{u}",
+            source="web",
+            utm_source="tail-small",
+        )
+        seq += 1
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    # 小尾部桶必须计入抑制，且全部返回桶（不截断）均置空，总计置空
+    assert len(s["top_utm"]) == 11, "top_utm 不应只保留前 10 个桶"
+    assert s["joint_suppression"] is True and s["totals_suppressed"] is True
+    assert s["total_events"] is None and s["unique_users"] is None
+    assert s["by_name"]["visit"]["events"] is None and s["by_name"]["visit"]["users"] is None
+    assert all(b["events"] is None and b["users"] is None and b["suppressed"] is True for b in s["top_utm"])
+    assert any(b["utm_source"] == "tail-small" for b in s["top_utm"])
+    # K=0 时不做抑制且仍然返回全部 11 个桶
+    saved_k = settings_env.analytics_min_cohort_size
+    settings_env.analytics_min_cohort_size = 0
+    try:
+        r0 = client.get(
+            "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+            headers={"X-Admin-Token": "test-admin"},
+        )
+        s0 = r0.json()
+        assert len(s0["top_utm"]) == 11
+        assert s0["total_events"] == 52
+        assert any(b["utm_source"] == "tail-small" and b["users"] == 2 for b in s0["top_utm"])
+    finally:
+        settings_env.analytics_min_cohort_size = saved_k
+
+
+def test_qa_summary_joint_suppression_blocks_cross_dimension_difference(client, settings_env):
+    # 7 个 web + 3 个 miniprogram，event name 均为 visit：
+    # by_name.visit=10、by_source.web=7、by_source.miniprogram=3（被抑制）。
+    # 若不联合抑制，10 - 7 = 3 可反推出被抑制的小样本人数。
+    for i in range(7):
+        _insert_event(name="visit", anon_id=f"anon_cd_w{i:02d}_0123456789", created_at=dt.datetime(2026, 12, 20, 10, 0, 0), event_id=f"evt_cd_w{i}", source="web")
+    for i in range(3):
+        _insert_event(name="visit", anon_id=f"anon_cd_m{i:02d}_0123456789", created_at=dt.datetime(2026, 12, 20, 11, 0, 0), event_id=f"evt_cd_m{i}", source="miniprogram")
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    assert s["joint_suppression"] is True and s["totals_suppressed"] is True
+    assert s["total_events"] is None and s["unique_users"] is None
+    for bucket in list(s["by_name"].values()) + list(s["by_source"].values()) + s["top_utm"]:
+        assert bucket["users"] is None and bucket["events"] is None and bucket["suppressed"] is True
+    assert s["by_name"]["visit"]["users"] is None  # 10 也不得返回，防止 10-7
+    assert s["by_source"]["web"]["users"] is None
+
+
+def test_qa_summary_joint_suppression_cross_dim_without_small_bucket(client, settings_env):
+    # 所有单维度桶都 >= K，但跨维度差值为 3（<K）：
+    # 5 个 other 用户有 visit+report，5 个 web 用户有 visit+report，2 个 web 用户仅 visit。
+    # by_name.report=10 人，by_source.web=7 人，差值 3 可被差集推断，仍需联合抑制。
+    seq = []
+    for i in range(5):
+        seq.append(("visit", f"anon_xo_v{i}_0123456789", "other", "evt_xo_v" + str(i)))
+        seq.append(("report", f"anon_xo_v{i}_0123456789", "other", "evt_xo_r" + str(i)))
+        seq.append(("visit", f"anon_xw_v{i}_0123456789", "web", "evt_xw_v" + str(i)))
+        seq.append(("report", f"anon_xw_v{i}_0123456789", "web", "evt_xw_r" + str(i)))
+    for i in range(2):
+        seq.append(("visit", f"anon_xw_o{i}_0123456789", "web", "evt_xw_ov" + str(i)))
+    for idx, (name, anon, source, event_id) in enumerate(seq):
+        _insert_event(name=name, anon_id=anon, created_at=dt.datetime(2026, 12, 20, 12, 0, idx), event_id=event_id, source=source)
+    single = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20&utm_source=zzz",
+        headers={"X-Admin-Token": "test-admin"},
+    ).json()
+    assert single["total_events"] == 0  # 过滤后无数据，不触发抑制（K=5 下 0 允许）
+    r = client.get(
+        "/api/v1/admin/analytics/summary?date_from=2026-12-20&date_to=2026-12-20",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    s = r.json()
+    # 无任何 <K 单桶（by_source: web=7, other=5; by_name: visit=12, report=10），但 10-7=3 跨维度差集泄漏
+    assert s["joint_suppression"] is True
+    assert s["total_events"] is None and s["unique_users"] is None
+    for bucket in list(s["by_name"].values()) + list(s["by_source"].values()) + s["top_utm"]:
+        assert bucket["users"] is None and bucket["events"] is None and bucket["suppressed"] is True
 
 

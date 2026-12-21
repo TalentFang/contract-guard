@@ -9,7 +9,7 @@
   - 旧客户端事件名自动映射：`web_open/app_launch/page_view/install → visit`，`upload/upload_submit/files_picked → upload_start`，`paywall/unlock_click/report_view_locked → paywall_view`，`report/report_open/report_view_unlocked → report_view`，`pay/checkout → checkout_start`，`redeem_success` 忽略。
 - 可选字段：`event_id`（`[A-Za-z0-9:_-]{8,64}`，缺省服务端生成 `evt_<hex>`；重复幂等）、`anon_id` / 旧 `client_id`（`[A-Za-z0-9_-]{16,64}`，非法置空）、`session_id`（同规则）、`page_path` / 旧 `path`（去 query/hash，敏感片段置空）、`referrer`（仅 scheme://host）、`utm_source/utm_medium/utm_campaign/utm_term/utm_content`（白名单字符，顶层优先于旧嵌套 `utm` 对象，非法置空）、`occurred_at` / 旧 `ts`（ISO 或 epoch 秒/毫秒，非法 400；仅参考字段，不参与漏斗排序/日期/窗口计算）、`job_id` / `track_id`（≤32 字符字符串，否则 400）、`props`。
 - `props`：最多 10 个键、序列化 ≤ 1024 字节、仅标量值、字符串 ≤ 200 字符，否则 400；落库按白名单归一化（`scenario/file_type/size_kb/mock/channel/result/error_code/step/variant/page/scene/from`），未知/敏感键静默丢弃。`filename/job_id/user_id/token/content` 等永不入库。
-- 来源 `source` 仅由服务端推导（`web/extension/miniprogram/server/legacy/unknown`，客户端传入的 `source` 被忽略）：`Origin` 为格式合法的扩展协议（chrome-extension 32 位 a-p ID / moz-extension UUID；若配置 `ANALYTICS_EXTENSION_IDS` 则仅白名单 ID）→`extension`；`Origin` 命中 `CORS_ORIGINS` 或同源→`web`；无 `Origin` 且 `X-CG-Client: miniprogram`→`miniprogram`；关联旧任务且无客户端来源时回退任务来源（仅白名单 `web/extension/miniprogram`），否则 `unknown`。非法/未录白名单的 extension Origin 记为 `unknown`。
+- 来源 `source` 仅由服务端推导（`web/extension/miniprogram/server/legacy/unknown`，客户端传入的 `source` 被忽略）：`Origin` 为严格格式合法的扩展协议（仅 `chrome-extension://` + 32 位 a-p ID，或 `moz-extension://` + 标准 UUID；拒绝带路径/查询/fragment/用户信息/空白等绕过形式；若配置 `ANALYTICS_EXTENSION_IDS` 则仅白名单 ID）→`extension`；`Origin` 命中 `CORS_ORIGINS` 或同源→`web`；无 `Origin` 且 `X-CG-Client: miniprogram`→`miniprogram`；关联旧任务且无客户端来源时回退任务来源（仅白名单 `web/extension/miniprogram`），否则 `unknown`。非法/未录白名单的 extension Origin 记为 `unknown`。
 - 任务关联（决定 A）：`track_id` 是随机 128bit 不可逆的统计关联键，凭 `track_id` 即可把客户端事件关联到 `job_ref = Job.analytics_id`（无需 Bearer，[不是鉴权凭证]）；旧客户端 `job_id` 仅在任务存在且（匿名任务或有效 `Authorization` token 与 `job.user_id` 一致）时瞬态解析为 `job_ref`，校验失败一律降级匿名 202、不泄露枚举；任何路径均不落库原始 `job_id`/`user_id`/token。
 - 隐私：事件表不写入原始 `job_id`、`user_id`、IP、token、合同文本或文件名；`user_id/job_id` 历史列保留但恒为 NULL。
 - 服务端权威事件：建任务成功写 `upload_success`、流水线报告落库写 `report_done`、兑换/mock 支付解锁写 `unlock`；固定 `event_id = srv:<name>:<track_id>` 幂等，写入异常隔离不影响主业务。
@@ -21,8 +21,9 @@
   - 时间基准：一律使用服务端 `Event.created_at`（UTC）；客户端 `occurred_at` 仅存储参考，不参与排序、首访日期、deadline 或日期过滤。Web 在创建任务前 `await` 上报 `upload_start`，保证 `upload_start.created_at < upload_success.created_at`。
   - 区间 ≤180 天；漏斗步骤 `visit → upload_start → upload_success → report_done → paywall_view → unlock`，按匿名用户单调时间窗（`visit` 起 `window_days` 天内）计算；返回每步 `users/raw_users/conversion_from_visit/conversion_from_prev`（`raw_users` 落在 `(0,K)` 时同样置空，不返回小样本精确人数）。
   - `daily=1` 按首次 `visit`（服务端时间）日期分日队列。
-- `GET /api/v1/admin/analytics/summary?...`：`total_events`、`unique_users`、`by_name`、`by_source`、`top_utm`（前 10）。任一桶小样本被抑制时顶层总计置空并标 `totals_suppressed:true`。
-- K 抑制（隐私优先口径，与 `m2-tech-plan.md` 旧“总量/整体仍可见”描述不同，以本节为准）：首访 cohort 或任一后续步骤人数落在 `(0, K)` 时整组抑制（`users/raw_users/conversion=null`，`visit_users=null`）；按日查询任一日被抑制时整体漏斗也置空；summary 任一分桶被抑制时 `total_events/unique_users=null`，避免差集反推。
+- `GET /api/v1/admin/analytics/summary?...`：`total_events`、`unique_users`、`by_name`、`by_source`、`top_utm`。**不做 top-N 截断**：全部 UTM 桶（含第 11+ 个尾部桶）都返回并参与抑制计算，避免 `total_events - 可见桶之和` 反推小样本尾部桶。任一桶小样本被抑制时顶层总计置空并标 `totals_suppressed:true`。
+- 跨维度联合抑制：当全部维度的分桶单元（by_name/by_source/top_utm 的 events/users，加上 total_events/unique_users）中存在 `(0, K)` 小样本单元，或可见分桶与整体总计之间存在差值落在 `(0, K)`（会把差集反推成小样本人数）时，触发 `joint_suppression:true`，所有分桶与总计全部置空（`suppressed_cells` 为全部单元数），不复出任何小样本精确人数。
+- K 抑制（隐私优先口径，与 `m2-tech-plan.md` 旧“总量/整体仍可见”描述不同，以本节为准）：首访 cohort 或任一后续步骤人数落在 `(0, K)` 时整组抑制（`users/raw_users/conversion=null`，`visit_users=null`）；按日查询任一日被抑制时整体漏斗也置空；summary 任一分桶被抑制或存在跨维度差集 `(0,K)` 时触发联合抑制，`total_events/unique_users` 与全部分桶置空，避免差集反推。
 - 被抑制字段不返回任何精确小样本人数：不返回 `suppressed_visit_users` / `suppressed_users` / 被抑制 `raw_visit_users`；仅返回 `suppressed_cells`（被抑制单元数元信息）与 `suppressed:true`。`0` 人单元不抑制。
 - 未配置 `ADMIN_TOKEN` 返回 503，口令错误 401，参数错误 400。
 
