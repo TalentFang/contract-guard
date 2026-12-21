@@ -114,3 +114,16 @@ def test_text_layer_subject_words_not_rewritten(tmp_path, settings_env):
     pages = extract_pages(pdf, "text-subject.pdf", settings_env)
     assert len(pages) == 1 and pages[0].page_no == 1 and pages[0].source == "text"
     assert "申方" in pages[0].text and "甲方" not in pages[0].text
+
+
+def test_ocr_subject_normalization_preserves_legitimate_jifang():
+    """P2-2：OCR 主体纠错不得把合法的“己方原因/己方人员”改写成“乙方”。"""
+    assert normalize_ocr_subjects("因己方原因造成损失的，由己方人员自行承担。") == (
+        "因己方原因造成损失的，由己方人员自行承担。"
+    )
+    assert normalize_ocr_subjects("己方过错造成损失的，己方责任免除。") == (
+        "己方过错造成损失的，己方责任免除。"
+    )
+    mixed = normalize_ocr_subjects("申方与己方签订合同；己方逾期付款的，已方承担违约责任。")
+    assert "甲方" in mixed and "乙方" in mixed
+    assert "申方" not in mixed and "己方" not in mixed and "已方" not in mixed

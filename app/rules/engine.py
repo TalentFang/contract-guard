@@ -35,11 +35,15 @@ class Rule:
     keywords: list[str] = field(default_factory=list)
     patterns: list[str] = field(default_factory=list)
     negations: list[str] = field(default_factory=list)
+    # 仅对列出的 negation 做逗号/分句作用域限定；其余 negation 保留既有整句语义。
+    scoped_negations: list[str] = field(default_factory=list)
     explain: str = ""
     fix: str = ""
     # 编译后的正则（不参与序列化）
     compiled: list[re.Pattern] = field(default_factory=list, repr=False, compare=False)
     compiled_negations: list[re.Pattern] = field(default_factory=list, repr=False, compare=False)
+    compiled_scoped_negations: list[re.Pattern] = field(default_factory=list, repr=False, compare=False)
+    compiled_unscoped_negations: list[re.Pattern] = field(default_factory=list, repr=False, compare=False)
 
 
 @dataclass
@@ -62,14 +66,26 @@ def _compile_rule(raw: dict) -> Rule:
         keywords=list(raw.get("keywords", [])),
         patterns=list(raw.get("patterns", [])),
         negations=list(raw.get("negations", [])),
+        scoped_negations=list(raw.get("scoped_negations", [])),
         explain=str(raw.get("explain", "")),
         fix=str(raw.get("fix", "")),
     )
     try:
         for pattern in [*rule.patterns, *rule.negations]:
             validate_regex_safety(pattern, owner=f"规则 {rule.id}")
+        if not set(rule.scoped_negations).issubset(set(rule.negations)):
+            raise ValueError(f"规则 {rule.id} scoped_negations 必须来自 negations")
         rule.compiled = [re.compile(p, re.IGNORECASE) for p in rule.patterns]
         rule.compiled_negations = [re.compile(p, re.IGNORECASE) for p in rule.negations]
+        if rule.id in SCOPED_NEGATION_RULES:
+            scoped_raw = list(rule.negations)
+            unscoped_raw: list[str] = []
+        else:
+            scoped_raw = list(rule.scoped_negations)
+            scoped_set = set(scoped_raw)
+            unscoped_raw = [p for p in rule.negations if p not in scoped_set]
+        rule.compiled_scoped_negations = [re.compile(p, re.IGNORECASE) for p in scoped_raw]
+        rule.compiled_unscoped_negations = [re.compile(p, re.IGNORECASE) for p in unscoped_raw]
     except (re.error, RegexSafetyError) as exc:  # 规则 JSON 写错/过危险时尽早暴露
         raise ValueError(f"规则 {rule.id} 正则错误: {exc}") from exc
     return rule
@@ -119,7 +135,6 @@ DEFER_TO: dict[str, frozenset[str]] = {
 
 SCOPED_NEGATION_RULES = frozenset({"T03", "G02", "Z11", "Z15", "G09", "F01", "G01", "G05", "F02"})
 
-
 def _is_negated(
     norm: str,
     sentence_span: tuple[int, int],
@@ -127,6 +142,7 @@ def _is_negated(
     hit_span: tuple[int, int] | None = None,
     *,
     scoped: bool = False,
+    anchor_end: bool = False,
 ) -> bool:
     """否定仅在同一句、且与命中重叠或处于同一逗号分句时生效。
 
@@ -136,17 +152,19 @@ def _is_negated(
     s, e = sentence_span
     if not scoped:
         return any(pat.search(norm, s, e) for pat in negations)
-    rs, re_ = hit_span if hit_span is not None else (s, e)
+    hit_start, hit_end = hit_span if hit_span is not None else (s, e)
     separators = (",", "，", ";", "；")
-    seg_l = max([s - 1] + [norm.rfind(sep, s, rs) for sep in separators]) + 1
+    probe = max(hit_start, hit_end - 1) if anchor_end else hit_start
+    seg_l = max([s - 1] + [norm.rfind(sep, s, probe) for sep in separators]) + 1
     seg_r = e
     for sep in separators:
-        pos = norm.find(sep, re_, e)
+        pos = norm.find(sep, hit_end, e)
         if pos >= 0:
             seg_r = min(seg_r, pos)
+    overlap_l, overlap_r = (seg_l, seg_r) if anchor_end else (hit_start, hit_end)
     for pat in negations:
         for match in pat.finditer(norm, s, e):
-            overlaps = max(match.start(), rs) < min(match.end(), re_)
+            overlaps = max(match.start(), overlap_l) < min(match.end(), overlap_r)
             same_segment = match.start() >= seg_l and match.end() <= seg_r
             if overlaps or same_segment:
                 return True
@@ -568,31 +586,35 @@ def match_rules(
             accepted = False
             for pat in rule.compiled:
                 for m in pat.finditer(norm):
-                    s, e = sentence_span_in_norm(norm, m.start(), m.end())
+                    hit_start, hit_end = m.start(), m.end()
+                    s, e = sentence_span_in_norm(norm, hit_start, hit_end)
                     if rule.id == "Z13":
                         if not _z13_rate_is_high(norm, (s, e)):
                             continue
                         if _is_negated(
-                            norm, (s, e), _z13_context_negations(rule), (m.start(), m.end()),
+                            norm, (s, e), _z13_context_negations(rule), (hit_start, hit_end),
                             scoped=True,
                         ):
                             continue
                         # 条件/责任原因（不可抗力、出租方/银行系统原因）与解除后免责
                         # 仅豁免明确因果连接且仍属同一逾期事件的结果分句。
                         cause = _Z13_CAUSE_EXEMPT_RE.search(norm, s, e)
-                        if cause and cause.start() <= m.start():
-                            between = norm[cause.end():m.start()] if cause.end() <= m.start() else ""
+                        if cause and cause.start() <= hit_start:
+                            between = norm[cause.end():hit_start] if cause.end() <= hit_start else ""
                             extra_clause = sum(between.count(sep) for sep in ",，") > 1
                             if not extra_clause and not _Z13_CAUSE_BREAK_RE.search(between):
                                 continue
                         if _Z13_TERMINATION_EXEMPT_RE.search(norm, s, e):
                             continue
-                    elif _is_negated(
-                        norm, (s, e), rule.compiled_negations, (m.start(), m.end()),
-                        scoped=rule.id in SCOPED_NEGATION_RULES,
+                    elif any(
+                        pat.search(norm, s, e) for pat in rule.compiled_unscoped_negations
+                    ) or _is_negated(
+                        norm, (s, e), rule.compiled_scoped_negations, (hit_start, hit_end),
+                        scoped=True,
+                        anchor_end=bool(rule.scoped_negations) and rule.id not in SCOPED_NEGATION_RULES,
                     ):
                         continue
-                    quote = extract_quote_for_span(clause.text, m.start(), m.end())
+                    quote = extract_quote_for_span(clause.text, hit_start, hit_end)
                     if not quote:
                         continue
                     hits.append(
@@ -600,8 +622,8 @@ def match_rules(
                             rule=rule,
                             clause_idx=clause.idx,
                             page_no=clause.page_no,
-                            norm_start=m.start(),
-                            norm_end=m.end(),
+                            norm_start=hit_start,
+                            norm_end=hit_end,
                             quote=quote,
                         )
                     )

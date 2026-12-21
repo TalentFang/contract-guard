@@ -327,3 +327,82 @@ def test_pdf_eval_p1_remaining_public_compliance_boundaries():
     )
     assert "G05" in _hit_ids("本店可随时终止服务，无需通知。", "健身/预付")
     assert "G05" in _hit_ids("甲方有权单方调整服务价格，无需通知。", "健身/预付")
+
+
+def test_pdf_eval_p1_compound_clause_scoped_negation_regression():
+    """P1 复审阻断：新增否定仅作用于所在分句，复合句中的风险分句仍须命中。"""
+    cases = [
+        (
+            "保险",
+            "全部损失赔款＝保险金额－绝对免赔额，且医保目录外费用一律不予报销。",
+            "B03",
+        ),
+        (
+            "保险",
+            "保险责任开始前解除合同收取3%退保手续费并退还保险费，但犹豫期后退保仅退现金价值。",
+            "B04",
+        ),
+        (
+            "保险",
+            "在上述保险责任范围内，下列情况下保险人不负责赔偿，但火灾造成的损失保险人也不承担赔偿责任。",
+            "B01",
+        ),
+        (
+            "培训贷",
+            "培训机构不得向学员作出保过、包过承诺，但本课程承诺保过、不过全额退款。",
+            "T01",
+        ),
+        (
+            "培训贷",
+            "机构不得使用培训贷款，但强制学员办理培训贷。",
+            "T02",
+        ),
+        (
+            "通用",
+            "未经用户同意，甲方不得收集人脸信息，但甲方默认收集用户人脸信息用于营销。",
+            "G04",
+        ),
+    ]
+    for scenario, text, expected in cases:
+        hits = _hit_ids(text, scenario)
+        assert expected in hits, (scenario, text, expected, hits)
+
+    # 既有单句合规负例不得回退为误报
+    assert "B01" not in _hit_ids("在上述保险责任范围内，下列情况下，保险人不负责赔偿。", "保险")
+    assert "B03" not in _hit_ids("全部损失赔款＝保险金额－绝对免赔额。", "保险")
+    assert "B04" not in _hit_ids("保险责任开始前解除合同，收取3%退保手续费并退还保险费。", "保险")
+    assert "T01" not in _hit_ids("培训机构不得向学员作出保过、包过承诺。", "培训贷")
+    assert "T02" not in _hit_ids("培训机构不得使用培训贷款方式。", "培训贷")
+    assert "G04" not in _hit_ids("未经乙方同意，甲方不得收集、使用、加工、传输乙方的个人信息。", "通用")
+
+
+def test_pdf_eval_p2_f08_unrefundable_synonyms_and_b09_parenthetical():
+    """P2-1/P2-3：F08 覆盖不可退/不能退/无法退；B09 标准句带括号补充说明不误报。"""
+    for text in [
+        "会员卡有效期届满后余额不可退还。",
+        "会员卡有效期届满后余额不可退。",
+        "会员卡有效期届满后余额不能退还。",
+        "会员卡有效期届满后余额无法退还。",
+        "会员卡有效期届满后余额不退还。",
+    ]:
+        assert "F08" in _hit_ids(text, "健身/预付"), text
+    assert "F08" not in _hit_ids("会员卡有效期届满后余额可退还。", "健身/预付")
+    assert "F08" not in _hit_ids("剩余金额应返还。", "健身/预付")
+    assert "F08" not in _hit_ids("租赁期满后押金不予退还。", "租房")
+    assert "B09" not in _hit_ids(
+        "发生保险事故时，应及时采取合理的施救措施，并在保险事故发生后48小时内通知保险人（不可抗力除外）。",
+        "保险",
+    )
+    assert "B09" in _hit_ids("理赔材料原件一律不予退还。", "保险")
+
+
+def test_pdf_eval_p2_public_insurance_standard_clauses_no_regression():
+    """P2 回归：保险标准条款（放弃追偿/未投保交强险/拒绝赔偿告知）不得因分句作用域改写误报。"""
+    standard = [
+        "保险人未赔偿之前，被保险人放弃对第三方请求赔偿的权利的，保险人不承担赔偿责任。",
+        "保险事故发生时，被保险机动车未投保机动车交通事故责任强制保险或机动车交通事故责任强制保险合同已经失效的，对于机动车交通事故责任强制保险责任限额以内的损失和费用，保险人不负责赔偿。",
+        "第四十三条保险人依照本条款第四十二条的约定作出核定后，对不属于保险责任的，应当自作出核定之日起三日内向被保险人发出拒绝赔偿通知书，并说明理由。",
+    ]
+    for text in standard:
+        hits = _hit_ids(text, "保险")
+        assert "B01" not in hits and "B07" not in hits, (text, hits)

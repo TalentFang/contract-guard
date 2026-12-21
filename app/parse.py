@@ -130,16 +130,33 @@ def _visible_len(text: str) -> int:
 # RapidOCR 对合同常见主体词的形近误识别（仅作用于 OCR 文本，不改文本层/页码）。
 _OCR_SUBJECT_FIXES = (
     ("申方", "甲方"),
-    ("己方", "乙方"),
     ("已方", "乙方"),
 )
+# “己方”在“因己方原因/己方人员”等自指语境中是合法用语，不得无条件改写为“乙方”。
+_JIFANG_SELF_AFTER = (
+    "原因", "过错", "责任", "人员", "员工", "代表", "义务", "权利",
+    "利益", "立场", "内部", "自己", "一方",
+)
+
+
+def _replace_ocr_jifang(match: re.Match[str], text: str) -> str:
+    start, end = match.span()
+    before = text[max(0, start - 2):start]
+    after = text[end:end + 6]
+    if re.search(r"(?:因|由|系|非|属于)$", before):
+        return "己方"
+    if after.startswith(_JIFANG_SELF_AFTER) or (
+        after.startswith("的") and after[1:].startswith(_JIFANG_SELF_AFTER)
+    ):
+        return "己方"
+    return "乙方"
 
 
 def normalize_ocr_subjects(text: str) -> str:
     """对 OCR 文本做受控的主体词形近纠错，不改变页面结构与引用位置。"""
     for wrong, right in _OCR_SUBJECT_FIXES:
         text = text.replace(wrong, right)
-    return text
+    return re.sub(r"己方", lambda m: _replace_ocr_jifang(m, text), text)
 
 
 def _get_ocr_engine():
