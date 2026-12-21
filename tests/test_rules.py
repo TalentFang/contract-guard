@@ -140,6 +140,19 @@ def test_generic_rule_defers_to_specialized_overlapping_hit():
     generic = RuleHit(rules["G01"], 0, 1, 0, 10, "x")
     specific = RuleHit(rules["B01"], 0, 1, 2, 8, "x")
     other_clause = RuleHit(rules["B01"], 1, 1, 2, 8, "x")
+    expected_defer = {
+        "G01": {"B01", "F01", "F09", "G07", "L11"},
+        "G02": {"B04", "F03", "Z09"},
+        "G05": {"T06", "Z08"},
+        "Z11": {"Z02"},
+    }
+    existing_ids = {r.id for r in load_rules()}
+    assert set(DEFER_TO) == set(expected_defer)
+    for key, values in expected_defer.items():
+        assert set(DEFER_TO[key]) == values
+        assert key in existing_ids
+        assert values <= existing_ids
+    assert len(existing_ids) == 69
     assert "B01" in DEFER_TO["G01"]
     assert [h.rule.id for h in _dedupe_overlapping_hits([generic, specific])] == ["B01"]
     # 不重叠或不同 clause 时两份命中均保留
@@ -178,3 +191,48 @@ def test_v22_semantic_fixes_specific_generic_and_overlap():
     assert "Z16" in _hit_ids("承租人应向出租人支付三个月租金的押金。", "租房")
     assert "Z16" not in _hit_ids("承租人欠租的，出租人可从押金中抵扣三个月租金。", "租房")
     assert "Z16" not in _hit_ids("违约金为三个月租金。", "租房")
+
+
+@pytest.mark.parametrize(
+    ("text", "should_hit"),
+    [
+        ("每月加收500元，月租金1000元。", True),
+        ("每逾期一日加收50元，累计不超过500元，月租金1000元。", True),
+        ("每逾期一个月加收500元，月租金1000元。", True),
+        ("逾期付款违约金按日租金0.06%计算。", True),
+        ("逾期付款违约金按日租金千分之五计算。", True),
+        ("逾期按日租金0.03%计收，次月起按日租金0.08%计收。", True),
+        ("年利率24%逾期违约金。", True),
+        ("日1%违约金。", True),
+        ("月5%违约金。", True),
+        ("逾期5日内免收违约金，宽限期后按日1%计收违约金。", True),
+        ("逾期利率按同期LPR计算，另按日1%收违约金。", True),
+        ("因不可抗力导致逾期，但其余逾期按日1%计收违约金。", True),
+        ("租金逾期违约金为月租金三倍。", True),
+        ("每逾期一日加收50元且无上限。", True),
+        ("每逾期一日加收100元，累计不超过300元，月租金1000元。", True),
+        ("逾期付款违约金按日租金0.05%计算。", False),
+        ("逾期付款违约金按日租金0.05%计算，逾期超过30日按同期LPR 4倍计算。", False),
+        ("逾期付款违约金按一年期LPR的4倍计算。", False),
+        ("逾期付款违约金按日租金0.015%计算，无上限长期累计。", False),
+        ("逾期付款违约金按日租金0.05%计算，且甲方提前书面催告。", False),
+        ("逾期每日加收10元，累计不超过500元，月租金5000元。", False),
+        ("每逾期一日加收5元。", False),
+        ("每月租金1000元，押金2000元。", False),
+        ("押金为月租金5%。", False),
+        ("物业费上涨5%。", False),
+        ("押金5%作为违约金。", False),
+        ("一次性加收50元，月租金1000元。", False),
+        ("因不可抗力导致逾期，按日租金1%计收违约金。", False),
+        ("因出租方原因导致逾期，按日1%计收违约金。", False),
+        ("因银行系统原因导致逾期，按日1%计收违约金。", False),
+        ("依法解除合同后，不再按日1%计收违约金。", False),
+        ("逾期付款违约金按月租金1.5%计算。", False),
+        ("逾期付款违约金按年利率18%计算。", False),
+        ("逾期付款违约金按同期LPR计算。", False),
+        ("违约金为三个月租金。", False),
+    ],
+)
+def test_z13_rate_fixed_amount_cap_and_scoped_negations(text, should_hit):
+    hits = _hit_ids(text, "租房")
+    assert ("Z13" in hits) is should_hit, (text, hits)

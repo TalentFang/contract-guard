@@ -25,7 +25,7 @@ r"""规则评测脚本：按 M2 方案 §3.4 对 dev / QA holdout 评测集计�
     must_not_match_failures 列出命中 case 与规则，checks.must_not_match_zero 参与硬门禁。
   - 无正例覆盖的规则在 --require-all-rules-covered（默认开）下判失败。
   - 每条规则至少 1 条 dev 负例（--min-negative-per-rule 默认 1）：负例 case
-    通过 ``negative_for`` 显式声明其针对的规则 id；未提供时兼容从 case_id 规则前缀推断。
+    从 case_id 的规则 id 前缀推断归属（严格 schema 不再接受 negative_for 字段）。
     负例覆盖不足判失败。
 
 字段语义（严格 schema）：
@@ -36,9 +36,10 @@ r"""规则评测脚本：按 M2 方案 §3.4 对 dev / QA holdout 评测集计�
     必须满足 expected_rules ⊆ allowed_rules 且与 forbidden_rules 不相交；
     仅影响 operational 诊断，strict precision 仍将所有额外命中计 FP。
   - ``severity_expect``：``any`` 表示不做等级断言；否则必须为 high/medium/low，
-    且所有 expected_rules 的 severity 都等于该值；无 expected_rules 的负例必须为 any。
-  - ``negative_for``：可选字符串数组（仅负例 type 使用，可为空）；表示该负例用于
-    覆盖哪些规则的易误报/否定场景；引用规则必须存在且不重复。
+    加载期只校验枚举；评测时 expected_rules 对应规则中至少一个 severity 与该值相等
+    即通过，否则计入 severity_mismatch 并使评测失败（不因混合 severity 在加载期拒绝）。
+  - 未知字段（含 negative_for）、非字符串、非法列表类型、空/纯空白或超过
+    MAX_TEXT_CHARS 的 text 均在加载期报错；notes 可选且必须为字符串。
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -56,6 +58,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.config import MAX_TEXT_CHARS  # noqa: E402
 from app.parse import PageText  # noqa: E402
 from app.rules import RULES_PATH, load_rules, match_rules  # noqa: E402
 from app.split import split_clauses  # noqa: E402
@@ -79,15 +82,28 @@ SCENARIO_ALIASES = {
     "通用": "通用",
 }
 REQUIRED_CASE_KEYS = {"case_id", "scenario", "text", "expected_rules", "type"}
+ALLOWED_CASE_KEYS = REQUIRED_CASE_KEYS | {
+    "allowed_rules",
+    "forbidden_rules",
+    "severity_expect",
+    "notes",
+}
 ALLOWED_SEVERITY_EXPECT = {"any", "high", "medium", "low"}
+HOLDOUT_MIN_CASES = 128
+LOW_PRECISION_THRESHOLD = 0.80
+LOW_PRECISION_MIN_SUPPORT = 3
 
 
 class EvalDataError(ValueError):
     """评测集或规则文件格式错误。"""
 
 
+def _is_string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
 def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """读取 JSONL 评测集并校验基本 schema / 场景 / 类型。"""
+    """读取 JSONL 评测集并按 plan §3.3 严格校验 schema / 场景 / 类型。"""
     path = Path(path or DEFAULT_CASES)
     if not path.is_file():
         raise EvalDataError(f"评测集不存在: {path}")
@@ -103,24 +119,37 @@ def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
             raise EvalDataError(f"{path}:{line_no} JSON 解析失败: {exc}") from exc
         if not isinstance(item, dict):
             raise EvalDataError(f"{path}:{line_no} 必须是 JSON 对象")
+        unknown = set(item) - ALLOWED_CASE_KEYS
+        if unknown:
+            raise EvalDataError(f"{path}:{line_no} 未知字段: {sorted(unknown)}")
         missing = REQUIRED_CASE_KEYS - set(item)
         if missing:
             raise EvalDataError(f"{path}:{line_no} 缺少字段: {sorted(missing)}")
-        case_id = str(item["case_id"])
-        if not case_id or case_id in seen_ids:
+        for field in ("case_id", "scenario", "text", "type"):
+            if not isinstance(item[field], str):
+                raise EvalDataError(f"{path}:{line_no} {field} 必须是字符串")
+        case_id = item["case_id"]
+        if not case_id.strip() or case_id in seen_ids:
             raise EvalDataError(f"{path}:{line_no} case_id 为空或重复: {case_id!r}")
         seen_ids.add(case_id)
-        scenario = str(item["scenario"])
+        scenario = item["scenario"]
         if scenario not in SCENARIO_ALIASES:
             raise EvalDataError(f"{path}:{line_no} 未知 scenario: {scenario!r}")
-        case_type = str(item["type"])
+        case_type = item["type"]
         if case_type not in VALID_TYPES:
             raise EvalDataError(f"{path}:{line_no} 未知 type: {case_type!r}")
+        text = item["text"]
+        if not text.strip():
+            raise EvalDataError(f"{path}:{line_no} text 不能为空或纯空白")
+        if len(text) > MAX_TEXT_CHARS:
+            raise EvalDataError(
+                f"{path}:{line_no} text 超过上限 {MAX_TEXT_CHARS} 字符（实际 {len(text)}）"
+            )
         expected = item["expected_rules"]
         forbidden = item.get("forbidden_rules", [])
-        if not isinstance(expected, list) or not all(isinstance(x, str) for x in expected):
+        if not _is_string_list(expected):
             raise EvalDataError(f"{path}:{line_no} expected_rules 必须是字符串数组")
-        if not isinstance(forbidden, list) or not all(isinstance(x, str) for x in forbidden):
+        if not _is_string_list(forbidden):
             raise EvalDataError(f"{path}:{line_no} forbidden_rules 必须是字符串数组")
         if len(expected) != len(set(expected)):
             raise EvalDataError(f"{path}:{line_no} expected_rules 含重复规则 id")
@@ -131,60 +160,50 @@ def load_cases(path: str | Path | None = None) -> list[dict[str, Any]]:
                 f"{path}:{line_no} expected_rules 与 forbidden_rules 不得相交: "
                 f"{sorted(set(expected) & set(forbidden))}"
             )
-        negative_for = item.get("negative_for", [])
-        if not isinstance(negative_for, list) or not all(isinstance(x, str) for x in negative_for):
-            raise EvalDataError(f"{path}:{line_no} negative_for 必须是字符串数组")
-        if len(negative_for) != len(set(negative_for)):
-            raise EvalDataError(f"{path}:{line_no} negative_for 含重复规则 id")
-        if negative_for and case_type not in NEGATIVE_TYPES:
-            raise EvalDataError(f"{path}:{line_no} 仅负例(type) 可使用 negative_for")
-        allowed_rules_raw = item.get("allowed_rules", [])
-        if allowed_rules_raw is None:
-            allowed_rules_raw = []
-        if not isinstance(allowed_rules_raw, list) or not all(isinstance(x, str) for x in allowed_rules_raw):
-            raise EvalDataError(f"{path}:{line_no} allowed_rules 必须是字符串数组")
-        if len(allowed_rules_raw) != len(set(allowed_rules_raw)):
-            raise EvalDataError(f"{path}:{line_no} allowed_rules 含重复规则 id")
         if "allowed_rules" in item:
-            if not set(expected) <= set(allowed_rules_raw):
+            allowed_rules = item["allowed_rules"]
+            if not _is_string_list(allowed_rules):
+                raise EvalDataError(f"{path}:{line_no} allowed_rules 必须是字符串数组")
+            if len(allowed_rules) != len(set(allowed_rules)):
+                raise EvalDataError(f"{path}:{line_no} allowed_rules 含重复规则 id")
+            if not set(expected) <= set(allowed_rules):
                 raise EvalDataError(
                     f"{path}:{line_no} allowed_rules 必须包含 expected_rules: "
-                    f"{sorted(set(expected) - set(allowed_rules_raw))}"
+                    f"{sorted(set(expected) - set(allowed_rules))}"
                 )
-            overlap = set(allowed_rules_raw) & set(forbidden)
+            overlap = set(allowed_rules) & set(forbidden)
             if overlap:
                 raise EvalDataError(
                     f"{path}:{line_no} allowed_rules 与 forbidden_rules 不得相交: {sorted(overlap)}"
                 )
-        severity_expect = str(item.get("severity_expect", "any"))
+        else:
+            allowed_rules = []
+        severity_expect = item.get("severity_expect", "any")
+        if not isinstance(severity_expect, str):
+            raise EvalDataError(f"{path}:{line_no} severity_expect 必须是字符串")
         if severity_expect not in ALLOWED_SEVERITY_EXPECT:
             raise EvalDataError(
                 f"{path}:{line_no} severity_expect 非法: {severity_expect!r}"
             )
-        if not expected and severity_expect != "any":
-            raise EvalDataError(
-                f"{path}:{line_no} 无 expected_rules 的 case severity_expect 必须为 any"
-            )
-        if not isinstance(item["text"], str):
-            raise EvalDataError(f"{path}:{line_no} text 必须是字符串")
+        notes = item.get("notes", "")
+        if not isinstance(notes, str):
+            raise EvalDataError(f"{path}:{line_no} notes 必须是字符串")
         cases.append(
             {
                 "case_id": case_id,
                 "scenario": scenario,
-                "text": item["text"],
+                "text": text,
                 "expected_rules": list(expected),
                 "forbidden_rules": list(forbidden),
-                "allowed_rules": list(allowed_rules_raw),
+                "allowed_rules": list(allowed_rules),
                 "type": case_type,
                 "severity_expect": severity_expect,
-                "negative_for": list(negative_for),
-                "notes": str(item.get("notes", "")),
+                "notes": notes,
             }
         )
     if not cases:
         raise EvalDataError(f"评测集为空: {path}")
     return cases
-
 
 def _sha256_file(path: str | Path) -> str:
     digest = hashlib.sha256()
@@ -210,11 +229,44 @@ def _current_code_sha() -> str:
     return "unknown"
 
 
+def _current_dirty() -> bool:
+    """检测工作区是否有未提交改动（不可判断时返回 False）。"""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return bool(proc.stdout.strip())
+    except Exception:  # pragma: no cover - 非 git 环境
+        pass
+    return False
+
+
+def _resolve_expected_sha(value: str) -> str:
+    """解析期望 SHA：64 位十六进制，或包含 SHA 的文件，或直接对文件取 SHA。"""
+    raw_value = str(value).strip()
+    if not raw_value:
+        raise EvalDataError("期望 SHA-256 不能为空")
+    path = Path(raw_value)
+    if path.is_file():
+        raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+        match = re.search(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])", raw)
+        if match:
+            return match.group(0).lower()
+        return _sha256_file(path)
+    if re.fullmatch(r"[0-9a-fA-F]{64}", raw_value):
+        return raw_value.lower()
+    raise EvalDataError(
+        f"无法解析期望 SHA-256（需 64 位十六进制或包含 SHA 的文件）: {raw_value!r}"
+    )
+
+
 def _infer_negative_for(case: dict[str, Any], known_rule_ids: set[str]) -> list[str]:
-    """负例归属规则：优先显式 negative_for，否则兼容从 case_id 规则前缀推断。"""
-    explicit = list(case.get("negative_for", []))
-    if explicit:
-        return explicit
+    """负例归属规则：按 case_id 的规则 ID 前缀推断（严格 schema 不再接受 negative_for）。"""
     match = re.match(r"^([A-Za-z]+\d{2})-", case["case_id"])
     if match and match.group(1) in known_rule_ids:
         return [match.group(1)]
@@ -240,35 +292,37 @@ def evaluate(
     require_all_rules_covered: bool = True,
     min_rules: int = 60,
     label: str = "dev",
+    holdout_sha256: str | None = None,
+    code_sha: str | None = None,
+    dirty: bool | None = None,
+    require_holdout_coverage: bool = False,
 ) -> dict[str, Any]:
     """运行评测并返回完整指标 + 阈值判定结果（不直接退出）。"""
-    rules = load_rules(rules_path or RULES_PATH)
+    cases_file = Path(cases_path or DEFAULT_CASES)
+    rules_file = Path(rules_path or RULES_PATH)
+    rules = load_rules(rules_file)
     rules_by_id = {r.id: r for r in rules}
-    cases = load_cases(cases_path)
+    cases = load_cases(cases_file)
+
+    cases_sha = _sha256_file(cases_file)
+    rules_sha = _sha256_file(rules_file)
+    if holdout_sha256:
+        expected_holdout_sha = _resolve_expected_sha(holdout_sha256)
+        if expected_holdout_sha != cases_sha:
+            raise EvalDataError(
+                "评测集 SHA-256 与期望 holdout SHA 不匹配: "
+                f"expected={expected_holdout_sha} actual={cases_sha}"
+            )
 
     for case in cases:
         referenced = (
             set(case["expected_rules"])
             | set(case["forbidden_rules"])
             | set(case["allowed_rules"])
-            | set(case["negative_for"])
         )
         unknown = referenced - set(rules_by_id)
         if unknown:
             raise EvalDataError(f"case {case['case_id']} 引用未知规则: {sorted(unknown)}")
-        sev = case["severity_expect"]
-        if case["expected_rules"] and sev != "any":
-            mismatch = sorted(
-                rid for rid in case["expected_rules"] if rules_by_id[rid].severity != sev
-            )
-            if mismatch:
-                raise EvalDataError(
-                    f"case {case['case_id']} severity_expect={sev} 与规则等级不符: {mismatch}"
-                )
-        if not case["expected_rules"] and sev != "any":
-            raise EvalDataError(
-                f"case {case['case_id']} 无 expected_rules 但 severity_expect={sev}"
-            )
 
     per_rule: dict[str, dict[str, Any]] = {
         r.id: {
@@ -296,6 +350,7 @@ def evaluate(
     forbidden_hits_total = 0
     failures: list[dict[str, Any]] = []
     must_not_match_failures: list[dict[str, Any]] = []
+    severity_mismatches: list[dict[str, Any]] = []
     positive_cases = 0
     paraphrase_cases = 0
     negative_unattributed: list[str] = []
@@ -323,6 +378,21 @@ def evaluate(
                     "case_id": case_id,
                     "must_not_match": sorted(forbidden),
                     "hits": sorted(forbidden_hits),
+                }
+            )
+
+        sev_expect = case["severity_expect"]
+        if sev_expect != "any" and not any(
+            rules_by_id[rid].severity == sev_expect for rid in expected
+        ):
+            severity_mismatches.append(
+                {
+                    "case_id": case_id,
+                    "severity_expect": sev_expect,
+                    "expected_rules": sorted(expected),
+                    "actual_severities": sorted(
+                        {rules_by_id[rid].severity for rid in expected}
+                    ),
                 }
             )
 
@@ -389,6 +459,37 @@ def evaluate(
         for rid, st in per_rule.items()
         if st["negative_support"] < min_negative_per_rule
     )
+    coverage_positive_gaps = sorted(rid for rid, st in per_rule.items() if st["support"] == 0)
+    coverage_negative_gaps = sorted(
+        rid for rid, st in per_rule.items() if st["negative_support"] < 1
+    )
+    holdout_coverage = {
+        "min_cases": HOLDOUT_MIN_CASES,
+        "case_count": len(cases),
+        "min_cases_ok": len(cases) >= HOLDOUT_MIN_CASES,
+        "positive_gap_rules": coverage_positive_gaps,
+        "negative_gap_rules": coverage_negative_gaps,
+        "ok": (
+            len(cases) >= HOLDOUT_MIN_CASES
+            and not coverage_positive_gaps
+            and not coverage_negative_gaps
+        ),
+    }
+    low_precision_rules = [
+        {
+            "rule_id": rid,
+            "precision": st["precision"],
+            "support": st["support"],
+            "predicted": st["predicted"],
+            "tp": st["tp"],
+            "fp": st["fp"],
+        }
+        for rid, st in per_rule.items()
+        if st["support"] >= LOW_PRECISION_MIN_SUPPORT
+        and st["predicted"]
+        and st["precision"] is not None
+        and st["precision"] < LOW_PRECISION_THRESHOLD
+    ]
     precision_strict = (
         total_tp / (total_tp + total_strict_fp)
         if (total_tp + total_strict_fp)
@@ -400,6 +501,7 @@ def evaluate(
         else 0.0
     )
     precision = precision_strict
+    coverage_required = require_holdout_coverage or label == "holdout"
     checks = {
         "rule_count_ok": len(rules) >= min_rules,
         "all_rules_covered": (not require_all_rules_covered) or not uncovered_rules,
@@ -409,21 +511,36 @@ def evaluate(
         "precision_ok": precision_strict >= min_precision,
         "negative_coverage_ok": not under_negative_rules,
         "must_not_match_zero": forbidden_hits_total == 0,
+        "severity_expect_ok": not severity_mismatches,
+        "holdout_coverage_ok": (not coverage_required) or holdout_coverage["ok"],
     }
     checks["operational_precision_ok"] = precision_operational >= min_precision
+    checks["low_precision_ok"] = not low_precision_rules
     checks["passed"] = all(
-        value for key, value in checks.items() if key != "operational_precision_ok"
+        value
+        for key, value in checks.items()
+        if key not in {"operational_precision_ok", "low_precision_ok"}
     )
+
+    resolved_code_sha = code_sha or _current_code_sha()
+    resolved_dirty = _current_dirty() if dirty is None else bool(dirty)
+    timestamp = datetime.now(timezone.utc).isoformat()
+    expected_sha_value = _resolve_expected_sha(holdout_sha256) if holdout_sha256 else None
 
     return {
         "label": label,
-        "cases_path": str(Path(cases_path or DEFAULT_CASES)),
-        "rules_path": str(Path(rules_path or RULES_PATH)),
+        "cases_path": str(cases_file),
+        "rules_path": str(rules_file),
         "provenance": {
             "label": label,
-            "cases_sha256": _sha256_file(cases_path or DEFAULT_CASES),
-            "rules_sha256": _sha256_file(rules_path or RULES_PATH),
-            "code_sha": _current_code_sha(),
+            "input_cases_sha256": cases_sha,
+            "cases_sha256": cases_sha,
+            "rules_sha256": rules_sha,
+            "code_sha": resolved_code_sha,
+            "dirty": resolved_dirty,
+            "timestamp": timestamp,
+            "time": timestamp,
+            "holdout_sha256_expected": expected_sha_value,
         },
         "rule_count": len(rules),
         "case_count": len(cases),
@@ -458,16 +575,20 @@ def evaluate(
             "min_precision": min_precision,
             "min_negative_per_rule": min_negative_per_rule,
             "require_all_rules_covered": require_all_rules_covered,
+            "require_holdout_coverage": coverage_required,
         },
         "uncovered_rules": uncovered_rules,
         "negative_coverage_gaps": under_negative_rules,
+        "holdout_coverage": holdout_coverage,
+        "severity_mismatch": severity_mismatches,
+        "severity_mismatch_count": len(severity_mismatches),
+        "low_precision_rules": low_precision_rules,
         "must_not_match": forbidden_hits_total,
         "must_not_match_failures": must_not_match_failures,
         "checks": checks,
         "rules": [per_rule[r.id] for r in rules],
         "failures": failures,
     }
-
 
 def _print_report(result: dict[str, Any], *, verbose: bool = False) -> None:
     print(f"[eval:{result['label']}] cases={result['case_count']} rules={result['rule_count']}")
@@ -500,11 +621,25 @@ def _print_report(result: dict[str, Any], *, verbose: bool = False) -> None:
         print(f"  negative_coverage_gaps: {','.join(result['negative_coverage_gaps'])}")
     if ov["negative_unattributed_cases"]:
         print(f"  negative_unattributed_cases: {len(ov['negative_unattributed_cases'])}")
+    if result.get("low_precision_rules"):
+        print("  low_precision_rules: " + ",".join(
+            f"{x['rule_id']}(prec={x['precision']:.2f},support={x['support']})"
+            for x in result["low_precision_rules"]
+        ))
+    if result.get("severity_mismatch"):
+        print(f"  severity_mismatch: {len(result['severity_mismatch'])}")
+        for m in result["severity_mismatch"]:
+            print(
+                f"    {m['case_id']} severity_expect={m['severity_expect']} "
+                f"expected_rules={m['expected_rules']} actual={m['actual_severities']}"
+            )
     prov = result.get("provenance", {})
     if prov:
         print(
-            f"  provenance: label={prov.get('label')} cases_sha256={prov.get('cases_sha256')} "
-            f"rules_sha256={prov.get('rules_sha256')} code_sha={prov.get('code_sha')}"
+            f"  provenance: label={prov.get('label')} "
+            f"input_cases_sha256={prov.get('input_cases_sha256')} "
+            f"rules_sha256={prov.get('rules_sha256')} code_sha={prov.get('code_sha')} "
+            f"dirty={prov.get('dirty')} timestamp={prov.get('timestamp')}"
         )
     if result["failures"]:
         print(f"failure cases: {len(result['failures'])}")
@@ -533,6 +668,22 @@ def main(argv: list[str] | None = None) -> int:
         help="要求每条规则至少 1 条正例（默认开）",
     )
     parser.add_argument("--label", choices=["dev", "holdout"], default="dev")
+    parser.add_argument(
+        "--holdout-sha256",
+        default="",
+        help="期望的评测集 SHA-256（64 位十六进制或包含 SHA 的文件）；不匹配非 0",
+    )
+    parser.add_argument("--code-sha", default="", help="记录到 provenance 的代码 commit SHA")
+    parser.add_argument(
+        "--dirty",
+        action="store_true",
+        help="在 provenance 中标记工作区 dirty（不传时自动探测 git status）",
+    )
+    parser.add_argument(
+        "--require-holdout-coverage",
+        action="store_true",
+        help="要求评测集至少 128 例且每条规则至少 1 条正例和 1 条负例",
+    )
     parser.add_argument("--verbose", action="store_true", help="输出全部失败 case 与逐规则明细")
     args = parser.parse_args(argv)
 
@@ -547,6 +698,10 @@ def main(argv: list[str] | None = None) -> int:
             min_negative_per_rule=args.min_negative_per_rule,
             require_all_rules_covered=args.require_all_rules_covered,
             label=args.label,
+            holdout_sha256=args.holdout_sha256 or None,
+            code_sha=args.code_sha or None,
+            dirty=True if args.dirty else None,
+            require_holdout_coverage=args.require_holdout_coverage,
         )
     except (EvalDataError, ValueError) as exc:
         print(f"eval error: {exc}", file=sys.stderr)

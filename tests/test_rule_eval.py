@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -133,12 +134,13 @@ def test_dev_cases_schema_and_type_distribution():
     rule_ids = {r["id"] for r in _rules_payload()["rules"]}
     negative_covered: set[str] = set()
     for case in cases:
+        assert "negative_for" not in case
         if case["type"] in NEGATIVE_TYPES:
             assert case["expected_rules"] == []
             assert case["severity_expect"] == "any"
-            assert case["negative_for"], f"负例 {case['case_id']} 缺 negative_for"
-            assert set(case["negative_for"]) <= rule_ids
-            negative_covered.update(case["negative_for"])
+            match = re.match(r"^([A-Za-z]+\d{2})-", case["case_id"])
+            assert match and match.group(1) in rule_ids, case["case_id"]
+            negative_covered.add(match.group(1))
         else:
             assert case["expected_rules"], f"正例 {case['case_id']} 缺 expected_rules"
     assert rule_ids <= negative_covered, f"以下规则缺 dev 负例: {sorted(rule_ids - negative_covered)}"
@@ -177,22 +179,16 @@ def test_eval_schema_strict_validation(tmp_path):
         ({**base, "forbidden_rules": ["Z01"]}, "不得相交"),
         ({**base, "forbidden_rules": ["Z01", "Z01"]}, "重复规则 id"),
         ({**base, "severity_expect": "critical"}, "severity_expect 非法"),
-        ({**base, "severity_expect": "low"}, "与规则等级不符"),
-        ({**base, "negative_for": ["Z01"]}, "仅负例"),
-        (
-            {**base, "expected_rules": [], "type": "negation", "severity_expect": "high"},
-            "必须为 any",
-        ),
-        (
-            {
-                **base,
-                "expected_rules": [],
-                "type": "negation",
-                "severity_expect": "any",
-                "negative_for": ["Z99"],
-            },
-            "未知规则",
-        ),
+        ({**base, "severity_expect": 3}, "必须是字符串"),
+        ({**base, "expected_rules": "Z01"}, "必须是字符串数组"),
+        ({**base, "expected_rules": ["Z01", 2]}, "必须是字符串数组"),
+        ({**base, "negative_for": ["Z01"]}, "未知字段"),
+        ({**base, "text": ""}, "不能为空"),
+        ({**base, "text": "   \n\t"}, "不能为空"),
+        ({**base, "text": "押" * 200001}, "超过上限"),
+        ({**base, "type": "unknown"}, "未知 type"),
+        ({**base, "scenario": "unknown"}, "未知 scenario"),
+        ({**base, "notes": 123}, "notes 必须是字符串"),
     ]
     for idx, (row, pattern) in enumerate(invalid_rows):
         path = _write_cases(tmp_path / f"bad-{idx}.jsonl", [row])
@@ -298,12 +294,11 @@ def test_must_not_match_gate_fails_passed_and_cli_exit_code(tmp_path):
     """forbidden_rules（must_not_match）命中时 checks 与 CLI 退出码必须失败。"""
     dev_lines = DEV_CASES.read_text(encoding="utf-8").splitlines()
     extra = {
-        "case_id": "must-not-match-1",
+        "case_id": "G02-must-not-match-1",
         "scenario": "general",
         "text": "自动续费默认勾选，未经用户主动选择开通。",
         "expected_rules": [],
         "forbidden_rules": ["G02"],
-        "negative_for": ["G02"],
         "type": "hard_negative",
         "severity_expect": "any",
     }
@@ -324,7 +319,7 @@ def test_must_not_match_gate_fails_passed_and_cli_exit_code(tmp_path):
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["must_not_match"] == 1
     assert data["must_not_match_failures"] == [
-        {"case_id": "must-not-match-1", "must_not_match": ["G02"], "hits": ["G02"]}
+        {"case_id": "G02-must-not-match-1", "must_not_match": ["G02"], "hits": ["G02"]}
     ]
     assert data["checks"]["must_not_match_zero"] is False
     assert data["checks"]["passed"] is False
@@ -354,3 +349,139 @@ def test_allowed_rules_schema_validation(tmp_path):
         path = _write_cases(tmp_path / f"bad-allowed-{idx}.jsonl", [row])
         with pytest.raises(EvalDataError, match=pattern):
             evaluate(path)
+
+
+def test_eval_provenance_fields_and_mixed_severity_any_match(tmp_path):
+    rows = [
+        {
+            "case_id": "mix-1",
+            "scenario": "rental",
+            "text": "租赁期满后，乙方押金不予退还。",
+            "expected_rules": ["Z01", "Z13"],
+            "type": "positive",
+            "severity_expect": "medium",
+        },
+    ]
+    path = _write_cases(tmp_path / "mixed.jsonl", rows)
+    kwargs = dict(
+        min_recall=0.0,
+        min_high_risk_recall=0.0,
+        min_precision=0.0,
+        min_negative_per_rule=0,
+        require_all_rules_covered=False,
+        min_rules=0,
+        code_sha="a" * 40,
+        dirty=False,
+        label="dev",
+    )
+    result = evaluate(path, **kwargs)
+    prov = result["provenance"]
+    assert prov["label"] == "dev"
+    assert re.fullmatch(r"[0-9a-f]{64}", prov["input_cases_sha256"])
+    assert re.fullmatch(r"[0-9a-f]{64}", prov["rules_sha256"])
+    assert prov["code_sha"] == "a" * 40
+    assert prov["dirty"] is False
+    assert prov["timestamp"] == prov["time"]
+    # 混合 severity expected：any-match 通过（medium 与 Z13 相等）
+    assert result["severity_mismatch"] == []
+    assert result["severity_mismatch_count"] == 0
+    assert result["checks"]["severity_expect_ok"] is True
+    # 期望 low 但 Z01 为 high -> mismatch 并失败
+    only_bad = _write_cases(
+        tmp_path / "sevbad.jsonl",
+        [
+            {
+                "case_id": "mix-2",
+                "scenario": "rental",
+                "text": "租赁期满后，乙方押金不予退还。",
+                "expected_rules": ["Z01"],
+                "type": "positive",
+                "severity_expect": "low",
+            }
+        ],
+    )
+    bad = evaluate(only_bad, **kwargs)
+    assert bad["severity_mismatch"] == [
+        {
+            "case_id": "mix-2",
+            "severity_expect": "low",
+            "expected_rules": ["Z01"],
+            "actual_severities": ["high"],
+        }
+    ]
+    assert bad["checks"]["severity_expect_ok"] is False
+    assert bad["checks"]["passed"] is False
+
+
+def test_eval_cli_strict_schema_exit_code_and_holdout_sha(tmp_path):
+    bad = _write_cases(
+        tmp_path / "bad-schema.jsonl",
+        [
+            {
+                "case_id": "bad-1",
+                "scenario": "rental",
+                "text": "押金不予退还。",
+                "expected_rules": ["Z01"],
+                "type": "positive",
+                "severity_expect": "any",
+                "negative_for": ["Z01"],
+            }
+        ],
+    )
+    out = tmp_path / "bad-out.json"
+    proc = subprocess.run(
+        [sys.executable, "-m", "tools.eval_rules", "--cases", str(bad), "--json-out", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "未知字段" in proc.stderr
+    assert not out.exists()
+
+    # holdout SHA 不匹配应在生成报告前非 0
+    mismatch = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.eval_rules",
+            "--label",
+            "holdout",
+            "--holdout-sha256",
+            "0" * 64,
+            "--require-holdout-coverage",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert mismatch.returncode == 2, mismatch.stdout + mismatch.stderr
+    assert "SHA-256" in mismatch.stderr
+
+    # 合法 dev 报告记录 --code-sha 与 --dirty
+    out2 = tmp_path / "dev-report.json"
+    ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.eval_rules",
+            "--json-out",
+            str(out2),
+            "--code-sha",
+            "b" * 40,
+            "--dirty",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    data = json.loads(out2.read_text(encoding="utf-8"))
+    assert data["provenance"]["code_sha"] == "b" * 40
+    assert data["provenance"]["dirty"] is True
+    assert {"label", "input_cases_sha256", "rules_sha256", "code_sha", "dirty", "timestamp", "time"} <= set(
+        data["provenance"]
+    )
