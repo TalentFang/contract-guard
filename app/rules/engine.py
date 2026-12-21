@@ -214,7 +214,7 @@ _Z13_RENT_RE = re.compile(
     r"(?:月租金|每月租金|月租|欠款|欠付租金|租金|房租)[^。0-9]{0,8}"
     r"([0-9]+(?:\.[0-9]+)?|[零一二三四五六七八九十百千万点两]+)\s*元"
 )
-_Z13_LEGAL_RE = re.compile(r"(?:LPR|贷款市场报价利率|全国银行间同业拆借中心|同业拆借中心)")
+_Z13_LEGAL_RE = re.compile(r"(?:LPR|贷款市场报价利率|全国银行间同业拆借中心|同业拆借中心)", re.IGNORECASE)
 _Z13_FEE_TOPIC_RE = re.compile(
     r"逾期|拖欠|迟延|延迟|欠租|欠缴|未按期|未按时|滞纳金|滞纳费|违约金|罚息|逾期利息|逾期付款|违约利率|超期"
 )
@@ -320,6 +320,29 @@ def _z13_expression_bounds(text: str, seg_l: int, seg_r: int, start: int, end: i
     nxt = _Z13_EXPR_BREAK_RE.search(text, end, seg_r)
     right = nxt.start() if nxt else seg_r
     return left, right
+
+
+def _z13_cap_in_fee_scope(text: str, pattern: re.Pattern, fixed_seg_l: int, fixed_seg_r: int) -> re.Match | None:
+    """封顶只能绑定当前费用表达式，不能拿物业费/押金/租金等无关封顶压低罚金。"""
+    for m in pattern.finditer(text):
+        cap_l, cap_r, current, _ = _z13_segments(text, m.start(), m.end())
+        if _Z13_NON_FEE_PRICE_RE.search(current):
+            continue
+        prefix = text[cap_l:m.start()]
+        if _Z13_NON_FEE_PRICE_RE.search(prefix):
+            continue
+        if re.search(r"(?:租金|房租)", prefix) and not re.search(
+            r"逾期|违约金|滞纳金|滞纳费|罚息|逾期利息|加收|罚", prefix
+        ):
+            continue
+        # 只接受当前罚金分句、相邻分句，或与当前罚金分句直接相邻的续写封顶分句。
+        if cap_l <= fixed_seg_r and cap_r >= fixed_seg_l:
+            return m
+        gap_l, gap_r = (fixed_seg_r, cap_l) if cap_l > fixed_seg_r else (cap_r, fixed_seg_l)
+        between = text[gap_l:gap_r]
+        if between.count(",") + between.count("，") + between.count(";") + between.count("；") <= 1:
+            return m
+    return None
 
 
 def _z13_lpr_in_expression(text: str, seg_l: int, seg_r: int, start: int, end: int) -> bool:
@@ -440,9 +463,9 @@ def _z13_rate_is_high(norm: str, sentence_span: tuple[int, int]) -> bool:
         period = _Z13_PERIOD_MAP.get(m.group("period"))
         if period is None:
             continue
-        cap_match = _Z13_CAP_RE.search(text)
+        cap_match = _z13_cap_in_fee_scope(text, _Z13_CAP_RE, seg_l, seg_r)
         cap_amount = _cn_number(cap_match.group(1)) if cap_match else None
-        pct_cap_match = _Z13_CAP_PERCENT_RE.search(text)
+        pct_cap_match = _z13_cap_in_fee_scope(text, _Z13_CAP_PERCENT_RE, seg_l, seg_r)
         explicit_uncapped = bool(_Z13_UNCAPPED_RE.search(text))
         if base:
             ratio = amount / base
