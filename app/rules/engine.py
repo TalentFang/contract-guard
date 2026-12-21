@@ -232,6 +232,17 @@ _Z13_RECURRING_BARE_FEE_RE = re.compile(
 _Z13_NON_FEE_PRICE_RE = re.compile(
     r"押金|物业|管理费|上涨|涨幅|服务费|停车费|水电费|保证金"
 )
+_Z13_NON_RENT_OVERDUE_RE = re.compile(
+    r"(?:出租方|出租人|甲方|房东)[^。，,；;]{0,8}?"
+    r"(?:逾期|迟延|延迟)[^。，,；;]{0,8}?"
+    r"(?:交房|交付|退租|退款|维修|办证|交楼|退还)"
+)
+_Z13_EXPLICIT_RENT_OVERDUE_RE = re.compile(
+    r"逾期付款|逾期支付租金|逾期支付房租|逾期付租|逾期交租|逾期交纳租金|逾期缴纳租金|"
+    r"欠租|拖欠租金|欠付租金|欠缴租金|拒付租金|未按期支付租金|未按时支付租金|"
+    r"未按期交租|未按时交租|"
+    r"(?:承租人|乙方|租客)[^。，,；;]{0,8}?(?:逾期|拖欠|迟延|延迟|未按期|未按时|欠租)"
+)
 _Z13_CAP_RE = re.compile(
     r"(?:累计|合计|总额|最多|最高|上限|封顶|不超过|至多)[^。，,；;]{0,12}?"
     r"([0-9]+(?:\.[0-9]+)?|[零一二三四五六七八九十百千万点两]+)\s*元"
@@ -243,21 +254,25 @@ _Z13_CAP_PERCENT_RE = re.compile(
     r"(?P<num>[0-9]+(?:\.[0-9]+)?|[零一二三四五六七八九十百千万点两]+)\s*(?P<unit>%|‰)"
 )
 _Z13_UNCAPPED_RE = re.compile(r"无上限|不设上限|不封顶|上不封顶|无封顶")
+_Z13_CAUSE_SUBJECT_RE = (
+    r"(?:不可抗力|出租方|出租人|甲方|房东|银行系统)(?:原因|故障|系统|问题)?"
+)
+_Z13_CAUSE_RESULT_RE = (
+    r"(?:承租人|乙方|租客)?[^。，,；;]{0,8}?"
+    r"(?:逾期支付租金|逾期支付房租|逾期付款|逾期付租|逾期交租|逾期交纳租金|"
+    r"迟延支付租金|迟延付款|(?:逾期|迟延|延迟)(?!交房|交付|退租|退款|维修|办证|交楼|退还))"
+)
 _Z13_CAUSE_EXEMPT_RE = re.compile(
-    r"(?:"
-    r"(?:因|由于)(?:不可抗力|出租方|甲方|银行系统)(?:原因|故障|系统)?"
-    r"[^。，,；;]{0,12}?(?:导致|造成|致|引起)?[^。，,；;]{0,8}?(?:逾期|迟延|延迟)"
-    r"|"
-    r"(?:不可抗力|出租方|甲方|银行系统)(?:原因|故障|系统)?"
-    r"[^。，,；;]{0,12}?(?:导致|造成|致|引起)[^。，,；;]{0,8}?(?:逾期|迟延|延迟)"
-    r")"
+    r"(?:(?:因|由于)\s*" + _Z13_CAUSE_SUBJECT_RE + r"|系\s*" + _Z13_CAUSE_SUBJECT_RE + r"|" + _Z13_CAUSE_SUBJECT_RE + r")"
+    r"[^。，,；;]{0,12}?(?:导致|造成|致使|引起|所致|致)"
+    r"[^。，,；;]{0,12}?" + _Z13_CAUSE_RESULT_RE
 )
 _Z13_TERMINATION_EXEMPT_RE = re.compile(
     r"(?:依法|合同)?解除[^。]{0,12}(?:后)?[^。]{0,12}(?:不再|无需|不)[^。]{0,12}(?:计收|收取|支付|计算)"
 )
 _Z13_FIXED_FEE_VERB_RE = re.compile(r"加收|收取|计收|计算|支付|罚|滞纳金|违约金|罚息|滞纳费")
 _Z13_CAUSE_BREAK_RE = re.compile(
-    r"但|另|其余|其余逾期|其中|部分|除|超期后|超过.{0,4}(?:日|天|月|年)|[；;]"
+    r"但|另|其余|其余逾期|第二次逾期|再次逾期|二次逾期|其中|部分|除|超期后|超过.{0,4}(?:日|天|月|年)|[；;]"
     r"|(?:承租人|乙方|甲方|出租方)[^,，。；;]{0,8}?(?:逾期|拖欠|欠租|迟延|延迟)"
     r"|逾期付款|拖欠租金|欠付租金|欠租|迟延付款|延迟付款"
 )
@@ -290,6 +305,14 @@ def _z13_segments(text: str, start: int, end: int) -> tuple[int, int, str, str]:
 def _z13_has_fee_context(text: str, start: int, end: int) -> tuple[bool, int, int, str]:
     """费率/固定额必须与逾期、滞纳金、违约金等费用语境绑定，排除押金/物业费等价格。"""
     seg_l, seg_r, current, prev_text = _z13_segments(text, start, end)
+    # 出租方/甲方逾期交房、退款、维修等属于非付租逾期；仅在当前分句另有
+    # 明确承租人/乙方逾期付款表述或费用本身为逾期付款违约金时才进入 Z13。
+    non_rent_overdue = bool(
+        _Z13_NON_RENT_OVERDUE_RE.search(current)
+        or _Z13_NON_RENT_OVERDUE_RE.search(prev_text)
+    )
+    if non_rent_overdue and not _Z13_EXPLICIT_RENT_OVERDUE_RE.search(current):
+        return False, seg_l, seg_r, current
     if _Z13_OVERDUE_TOPIC_RE.search(current) or _Z13_STRONG_FEE_TERM_RE.search(current):
         return True, seg_l, seg_r, current
     if _Z13_NON_FEE_PRICE_RE.search(current):
@@ -556,9 +579,9 @@ def match_rules(
                             continue
                         # 条件/责任原因（不可抗力、出租方/银行系统原因）与解除后免责
                         # 仅豁免明确因果连接且仍属同一逾期事件的结果分句。
-                        cause = _Z13_CAUSE_EXEMPT_RE.search(norm, s, m.start())
-                        if cause:
-                            between = norm[cause.end():m.start()]
+                        cause = _Z13_CAUSE_EXEMPT_RE.search(norm, s, e)
+                        if cause and cause.start() <= m.start():
+                            between = norm[cause.end():m.start()] if cause.end() <= m.start() else ""
                             extra_clause = sum(between.count(sep) for sep in ",，") > 1
                             if not extra_clause and not _Z13_CAUSE_BREAK_RE.search(between):
                                 continue
