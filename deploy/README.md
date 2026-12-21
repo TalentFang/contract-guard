@@ -126,7 +126,7 @@ ADMIN_TOKEN=... deploy/smoke.sh --base-url https://localhost --admin-token "$ADM
    - `API_BASE=https://<DOMAIN>`（生产非 localhost 域可留空依赖同源；建议显式设置避免多域/预览域歧义）
    - `OCR_ENABLED`、LLM/VLM Key 按需配置；仅当经由 CDN/反代时设置 `TRUSTED_PROXIES`
    - `PAYMENT_QR_URL=/assets/payment-qr.jpg`、`PAYMENT_QR_FILE=/data/private/payment-qr.jpg`，并把真实收款码放到
-     `/opt/contract-guard/private/payment-qr.jpg`（`chown 1000:1000` 且 `chmod 600`，与 web 容器 `USER node` uid 1000 一致；`PAYMENT_QR_HOST_PATH` 可覆盖）
+     `/opt/contract-guard/private/payment-qr.jpg`（`chown 1000:1000` 且 `chmod 600`，与 web 容器 `USER node` uid 1000 一致；`PAYMENT_QR_HOST_PATH` 可在 env 文件中覆盖）。`deploy/preflight.sh` 会读取 env 中的 `PAYMENT_QR_HOST_PATH`，并按容器 uid 1000 的权限校验可读性（以 root 运行也不会因特权误判）。
 3. 上线前预检（缺失生产必填项或弱配置直接失败），再首次部署：
 
 ```bash

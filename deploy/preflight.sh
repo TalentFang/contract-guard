@@ -112,12 +112,32 @@ else
     *) fail "PAYMENT_QR_URL 须为站内相对路径或留空: $QR_URL" ;;
   esac
 fi
+# 按 web 容器运行身份 uid=1000/gid=1000 判断文件是否可读，避免以 root 特权误判。
+# root 且非 fakeroot 自测环境优先用 setpriv 精确判断（含 ACL）；否则按 owner/group/other 权限位判断。
+check_readable_uid1000() {
+  local file=$1 owner group mode bits
+  if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1 && [ -z "${FAKEROOTKEY:-}" ]; then
+    setpriv --reuid=1000 --regid=1000 --clear-groups test -r "$file"
+    return $?
+  fi
+  read -r owner group mode < <(stat -c '%u %g %a' -- "$file") || return 1
+  bits=$((8#$mode))
+  if [ "$owner" -eq 1000 ]; then
+    (( bits & 0400 ))
+  elif [ "$group" -eq 1000 ]; then
+    (( bits & 0040 ))
+  else
+    (( bits & 0004 ))
+  fi
+}
+
 if [ -n "$QR_URL" ] && [ "$QR_URL" != "/assets/payment-qr.svg" ] && [ "$SKIP_HOST_FILES" = 0 ]; then
-  HOST_QR=${PAYMENT_QR_HOST_PATH:-./private/payment-qr.jpg}
+  HOST_QR=$(get PAYMENT_QR_HOST_PATH)
+  HOST_QR=${HOST_QR:-./private/payment-qr.jpg}
   if [ ! -f "$HOST_QR" ]; then
     fail "宿主机私有收款码不存在: $HOST_QR（先放置并 chown 1000:1000 / chmod 600，或未启用时改回 /assets/payment-qr.svg）"
-  elif [ ! -r "$HOST_QR" ]; then
-    fail "宿主机私有收款码当前用户不可读: $HOST_QR（需让运行 Docker 的用户/容器 uid 1000 可读）"
+  elif ! check_readable_uid1000 "$HOST_QR"; then
+    fail "宿主机私有收款码对容器 uid 1000 不可读: $HOST_QR（需 chown 1000:1000 且 chmod 600，使 web 容器 USER node 可读）"
   fi
 fi
 
