@@ -5,9 +5,9 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Iterator
 
-from sqlalchemy import create_engine, delete, event, func, inspect, text, update
+from sqlalchemy import create_engine, delete, event, func, insert, inspect, or_, select, text, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -79,6 +79,56 @@ def _column_length(column: dict) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _has_column(engine: Engine, table: str, column: str) -> bool:
+    inspector = inspect(engine)
+    if not inspector.has_table(table):
+        return False
+    return column in {c["name"] for c in inspector.get_columns(table)}
+
+
+def _add_column_if_missing(engine: Engine, table: str, column: str, sql_type: str) -> None:
+    """跨 SQLite/PostgreSQL 幂等补列；并发 ADD COLUMN 冲突后重查确认。"""
+    if not inspect(engine).has_table(table) or _has_column(engine, table, column):
+        return
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+    except (OperationalError, ProgrammingError):
+        if not _has_column(engine, table, column):
+            raise
+
+
+def _create_index_if_missing(
+    engine: Engine, name: str, table: str, columns: tuple[str, ...], *, unique: bool = False
+) -> None:
+    """跨 SQLite/PostgreSQL 幂等建索引（IF NOT EXISTS；并发失败后确认索引已存在）。"""
+    inspector = inspect(engine)
+    if not inspector.has_table(table):
+        return
+    get_columns = getattr(inspector, "get_columns", None)
+    if callable(get_columns):
+        existing_columns = {c["name"] for c in get_columns(table)}
+        # 兼容旧库/测试替身：目标列尚不存在（由补列迁移负责）时跳过建索引
+        if any(col not in existing_columns for col in columns):
+            return
+    get_indexes = getattr(inspector, "get_indexes", None)
+    if not callable(get_indexes):
+        return
+    existing = {idx["name"] for idx in get_indexes(table)}
+    if name in existing:
+        return
+    cols = ", ".join(columns)
+    kind = "UNIQUE INDEX" if unique else "INDEX"
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"CREATE {kind} IF NOT EXISTS {name} ON {table} ({cols})"))
+    except (OperationalError, ProgrammingError):
+        fresh = inspect(engine)
+        existing = {idx["name"] for idx in fresh.get_indexes(table)}
+        if name not in existing:
+            raise
+
+
 def _run_light_migrations(engine: Engine) -> None:
     """轻量幂等迁移：补列 + 扩宽 code 列（旧短码作废，create_all 不会改旧列）。"""
     inspector = inspect(engine)
@@ -142,6 +192,79 @@ def _run_light_migrations(engine: Engine) -> None:
             .values(expires_at=now - dt.timedelta(seconds=1))
         )
         conn.execute(delete(PairingCode).where(func.length(PairingCode.code) != 32))
+
+    # 4) M2 A：redeem_codes 作废字段 + 索引 + legacy 批次归并（幂等）
+    _run_m2_admin_migrations(engine)
+
+
+def _run_m2_admin_migrations(engine: Engine) -> None:
+    """M2 发码管理增量迁移：只增列/索引、旧码归入 legacy 批次，可重复执行。"""
+    probe = inspect(engine)
+    if not callable(getattr(probe, "get_indexes", None)):
+        return
+    is_pg = engine.dialect.name == "postgresql"
+    _add_column_if_missing(engine, "redeem_codes", "voided_at", "TIMESTAMP NULL" if is_pg else "DATETIME NULL")
+    _add_column_if_missing(engine, "redeem_codes", "void_reason", "VARCHAR(120) NULL")
+    _create_index_if_missing(engine, "ix_redeem_codes_batch_id", "redeem_codes", ("batch_id",))
+    _create_index_if_missing(engine, "ix_redeem_codes_used_at", "redeem_codes", ("used_at",))
+    _create_index_if_missing(engine, "ix_redeem_codes_expires_at", "redeem_codes", ("expires_at",))
+    _create_index_if_missing(engine, "ix_redeem_codes_voided_at", "redeem_codes", ("voided_at",))
+    _create_index_if_missing(engine, "ix_audit_logs_created_at", "audit_logs", ("created_at",))
+    _create_index_if_missing(engine, "ix_audit_logs_action_created_at", "audit_logs", ("action", "created_at"))
+    _create_index_if_missing(engine, "ix_audit_logs_batch_id_created_at", "audit_logs", ("batch_id", "created_at"))
+
+    if not inspect(engine).has_table("redeem_codes") or not inspect(engine).has_table("redeem_batches"):
+        return
+    code_columns = {c["name"] for c in inspect(engine).get_columns("redeem_codes")}
+    if "batch_id" not in code_columns:
+        return
+    from .models import RedeemBatch, RedeemCode, utcnow
+
+    try:
+        with engine.begin() as conn:
+            code_count = conn.execute(select(func.count()).select_from(RedeemCode)).scalar() or 0
+            if not code_count:
+                return
+            legacy = conn.execute(select(RedeemBatch.id).where(RedeemBatch.id == "legacy")).first()
+            if legacy is None:
+                min_created = conn.execute(select(func.min(RedeemCode.created_at))).scalar()
+                conn.execute(
+                    insert(RedeemBatch).values(
+                        id="legacy",
+                        name="历史导入（M2 前）",
+                        note=None,
+                        source="legacy",
+                        created_at=min_created or utcnow(),
+                        expires_at=None,
+                        created_by="migration",
+                    )
+                )
+            # 无批次或指向不存在批次的旧码统一归入 legacy；已有有效批次的码不动
+            valid_batch_ids = select(RedeemBatch.id)
+            conn.execute(
+                update(RedeemCode)
+                .where(
+                    or_(
+                        RedeemCode.batch_id.is_(None),
+                        RedeemCode.batch_id.not_in(valid_batch_ids),
+                    )
+                )
+                .values(batch_id="legacy")
+            )
+    except IntegrityError:
+        # 并发启动时另一个进程已创建 legacy 批次；后续归并更新幂等，重新执行即可
+        with engine.begin() as conn:
+            valid_batch_ids = select(RedeemBatch.id)
+            conn.execute(
+                update(RedeemCode)
+                .where(
+                    or_(
+                        RedeemCode.batch_id.is_(None),
+                        RedeemCode.batch_id.not_in(valid_batch_ids),
+                    )
+                )
+                .values(batch_id="legacy")
+            )
 
 
 def init_db(url: str | None = None) -> None:

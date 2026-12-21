@@ -2,34 +2,41 @@
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
+import io
 import ipaddress
 import json
 import logging
+import math
 import re
 import secrets
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
-from sqlalchemy import delete, func, or_, select, update
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import db
+from .admin_auth import verify_admin_token
 from .config import Settings, get_settings, validate_runtime_settings
 from .models import (
+    AuditLog,
     AuthToken,
     Entitlement,
     Event,
     Job,
     PairingCode,
+    RedeemBatch,
     RedeemCode,
     Report,
     User,
@@ -38,6 +45,8 @@ from .models import (
 from .parse import IMAGE_EXTS, PDF_EXTS, ParseError, validate_upload_bytes
 from .schemas import (
     AdminRedeemCodesRequest,
+    AdminVoidBatchRequest,
+    AdminVoidCodesRequest,
     EventRequest,
     JobOut,
     PairRequest,
@@ -68,6 +77,7 @@ _RATE_LIMITS: dict[str, tuple[int, float]] = {
     "job_read": (600, 60.0),
     "export_delete": (60, 3600.0),
     "events": (120, 60.0),
+    "admin": (60, 60.0),
 }
 _RATE_MESSAGE = "请求过于频繁，请稍后再试"
 _REDEEM_ERROR = "兑换码无效或已使用"
@@ -85,7 +95,236 @@ def _rate_limits_from_settings(settings: Settings) -> dict[str, tuple[int, float
         # export 与 delete 合计 60 次/小时/IP 共用同一桶
         "export_delete": (max(1, settings.rate_limit_export_delete_per_hour), 3600.0),
         "events": (max(1, settings.rate_limit_events_per_minute), 60.0),
+        "admin": (max(1, settings.rate_limit_admin_per_minute), 60.0),
     }
+
+
+# ───────────────────────── 管理端鉴权/审计/CSV 辅助 ─────────────────────────
+
+
+ADMIN_STATUSES = ("unused", "used", "expired", "voided")
+AUDIT_ACTIONS = ("create_batch", "void_codes", "void_batch", "redeem", "export")
+ADMIN_MAX_BODY_BYTES = 16 * 1024
+ADMIN_EXPORT_MAX_ROWS = 5000
+
+
+def _require_admin(
+    request: Request, x_admin_token: str = Header(default="")
+) -> None:
+    """管理端统一依赖：先限流（防暴力探测），再常量时间校验口令。"""
+    _enforce_rate_limit(request, "admin")
+    verify_admin_token(get_settings(), x_admin_token)
+
+
+def _admin_request_id() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+def _code_fingerprint(code: str) -> str:
+    """审计用不可逆短指纹（不存完整兑换码）。"""
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+
+
+def _mask_code(code: str) -> str:
+    """列表/终端展示掩码：CG-…末4位（永不返回完整码）。"""
+    if len(code) <= 7:
+        return "…" + code[-2:]
+    return f"{code[:3]}…{code[-4:]}"
+
+
+def _admin_pagination(limit: int, offset: int, *, max_limit: int = 200) -> tuple[int, int]:
+    if limit < 1 or limit > max_limit:
+        raise HTTPException(400, f"limit 必须在 1..{max_limit} 之间")
+    if offset < 0:
+        raise HTTPException(400, "offset 不能为负数")
+    return limit, offset
+
+
+def _admin_status_filter(status: str | None) -> str | None:
+    if status in (None, ""):
+        return None
+    if status not in ADMIN_STATUSES:
+        raise HTTPException(400, "status 参数无效")
+    return status
+
+
+def _derive_status_value(row: RedeemCode, now: dt.datetime) -> str:
+    if row.used_at is not None:
+        return "used"
+    if row.voided_at is not None:
+        return "voided"
+    if row.expires_at is not None and row.expires_at <= now:
+        return "expired"
+    return "unused"
+
+
+def _derived_status_expr(now: dt.datetime):
+    """派生状态（优先级 used > voided > expired > unused；expires_at <= now 为过期）。"""
+    return case(
+        (RedeemCode.used_at.is_not(None), "used"),
+        (RedeemCode.voided_at.is_not(None), "voided"),
+        (
+            and_(
+                RedeemCode.expires_at.is_not(None),
+                RedeemCode.expires_at <= now,
+            ),
+            "expired",
+        ),
+        else_="unused",
+    )
+
+
+def _status_condition(status: str, now: dt.datetime):
+    """某派生状态对应的 SQL 条件（严格按优先级排他）。"""
+    if status == "used":
+        return RedeemCode.used_at.is_not(None)
+    if status == "voided":
+        return and_(
+            RedeemCode.used_at.is_(None),
+            RedeemCode.voided_at.is_not(None),
+        )
+    if status == "expired":
+        return and_(
+            RedeemCode.used_at.is_(None),
+            RedeemCode.voided_at.is_(None),
+            RedeemCode.expires_at.is_not(None),
+            RedeemCode.expires_at <= now,
+        )
+    return and_(
+        RedeemCode.used_at.is_(None),
+        RedeemCode.voided_at.is_(None),
+        or_(
+            RedeemCode.expires_at.is_(None),
+            RedeemCode.expires_at > now,
+        ),
+    )
+
+
+def _empty_counts() -> dict[str, int]:
+    return {"unused": 0, "used": 0, "expired": 0, "voided": 0, "total": 0}
+
+
+def _batch_counts(
+    session: Session, batch_ids: list[str], now: dt.datetime
+) -> dict[str, dict[str, int]]:
+    result = {bid: _empty_counts() for bid in batch_ids}
+    if not batch_ids:
+        return result
+    rows = session.execute(
+        select(
+            RedeemCode.batch_id,
+            func.sum(case((RedeemCode.used_at.is_not(None), 1), else_=0)),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            RedeemCode.used_at.is_(None),
+                            RedeemCode.voided_at.is_not(None),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            RedeemCode.used_at.is_(None),
+                            RedeemCode.voided_at.is_(None),
+                            RedeemCode.expires_at.is_not(None),
+                            RedeemCode.expires_at <= now,
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            RedeemCode.used_at.is_(None),
+                            RedeemCode.voided_at.is_(None),
+                            or_(
+                                RedeemCode.expires_at.is_(None),
+                                RedeemCode.expires_at > now,
+                            ),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+        )
+        .where(RedeemCode.batch_id.in_(batch_ids))
+        .group_by(RedeemCode.batch_id)
+    ).all()
+    for batch_id, used, voided, expired, unused in rows:
+        counts = {
+            "unused": int(unused or 0),
+            "used": int(used or 0),
+            "expired": int(expired or 0),
+            "voided": int(voided or 0),
+        }
+        counts["total"] = counts["unused"] + counts["used"] + counts["expired"] + counts["voided"]
+        result[batch_id] = counts
+    return result
+
+
+def _batch_payload(batch: RedeemBatch, counts: dict[str, int]) -> dict:
+    return {
+        "id": batch.id,
+        "name": batch.name,
+        "note": batch.note,
+        "source": batch.source,
+        "created_by": batch.created_by,
+        "created_at": batch.created_at,
+        "expires_at": batch.expires_at,
+        "counts": counts,
+    }
+
+
+def _audit_entry(
+    *,
+    action: str,
+    batch_id: str | None = None,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
+    detail: dict | None = None,
+    request_id: str | None = None,
+    actor: str = "admin-http",
+) -> AuditLog:
+    # detail 仅允许白名单内的数量/原因/过滤枚举，绝不写 token/完整码/合同/job_id
+    return AuditLog(
+        action=action,
+        actor=actor,
+        batch_id=batch_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        detail=detail,
+        request_id=request_id,
+    )
+
+
+def _csv_cell(value: object) -> str:
+    """RFC4180 CSV 字段 + 防电子表格公式注入（前置单引号）。"""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def _iso_utc(value: dt.datetime | None) -> str:
+    if value is None:
+        return ""
+    return value.isoformat(timespec="seconds")
+
+
+def _new_batch_id(now: dt.datetime) -> str:
+    return f"B{now:%Y%m%d}-{secrets.token_hex(4).upper()}"
 
 
 def _authorize_job(job: Job, user: User | None) -> None:
@@ -152,11 +391,26 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):
+        # 管理端请求体上限 16KB（所有 /api/v1/admin/* POST/PUT/PATCH；超限 413）
+        if request.url.path.startswith("/api/v1/admin/"):
+            raw_length = request.headers.get("content-length")
+            if raw_length:
+                try:
+                    if int(raw_length) > 16 * 1024:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "请求体过大"},
+                            headers={"Cache-Control": "no-store"},
+                        )
+                except ValueError:
+                    pass
         response = await call_next(request)
         # 匿名任务凭 job_id 访问：避免 URL 经 Referer 泄露到第三方资源
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        if request.url.path.startswith("/api/v1/admin/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     _register_routes(app)
@@ -304,7 +558,11 @@ def _enforce_rate_limit(request: Request, bucket: str) -> None:
         _prune_rate_hits(now)
         hits = [t for t in _RATE_HITS.get(key, []) if t > now - window]
         if len(hits) >= limit:
-            raise HTTPException(429, _RATE_MESSAGE)
+            oldest = hits[0] if hits else now
+            retry_after = max(1, math.ceil(window - (now - oldest)))
+            raise HTTPException(
+                429, _RATE_MESSAGE, headers={"Retry-After": str(retry_after)}
+            )
         hits.append(now)
         _RATE_HITS[key] = hits
 
@@ -827,21 +1085,43 @@ def _register_routes(app: FastAPI) -> None:
         # 演示/模拟支付兑换码：仅在显式开启 ALLOW_MOCK_PAYMENT 的本地/测试环境可用
         if settings.allow_mock_payment and code in MOCK_REDEEM_CODES:
             session.add(Entitlement(job_id=job.id, kind="mock_payment", code=code))
+            # mock 分支不读写 redeem_codes；审计只记 mock 标记与指纹，不写真实码
+            session.add(
+                _audit_entry(
+                    action="redeem",
+                    entity_type="mock_code",
+                    entity_id=_code_fingerprint(code),
+                    detail={"mock": True, "unlocked": True},
+                )
+            )
             session.commit()
             return {"unlocked": True}
         now = utcnow()
-        # 直接条件更新原子占用：UPDATE ... WHERE used_at IS NULL，查 rowcount 防并发双花
+        code_row = session.get(RedeemCode, code)
+        # 直接条件更新原子占用：used_at IS NULL 且 voided_at IS NULL（作废码不可兑换），
+        # 查 rowcount 防并发双花；expires_at == now 视为过期（要求 > now）。
         claimed = session.execute(
             update(RedeemCode)
             .where(
                 RedeemCode.code == code,
                 RedeemCode.used_at.is_(None),
+                RedeemCode.voided_at.is_(None),
                 or_(RedeemCode.expires_at.is_(None), RedeemCode.expires_at > now),
             )
             .values(used_at=now, used_by_job_id=job.id)
         )
         if claimed.rowcount == 1:
             session.add(Entitlement(job_id=job.id, kind="redeem", code=code))
+            # 审计与兑换/权益同一事务提交；只记指纹与批次，不记完整码/token/job_id
+            session.add(
+                _audit_entry(
+                    action="redeem",
+                    batch_id=code_row.batch_id if code_row is not None else None,
+                    entity_type="redeem_code",
+                    entity_id=_code_fingerprint(code),
+                    detail={"unlocked": True},
+                )
+            )
             session.commit()
             return {"unlocked": True}
 
@@ -923,25 +1203,49 @@ def _register_routes(app: FastAPI) -> None:
         session.commit()
         return {"ok": True}
 
-    # ── 管理端：批量生成兑换码 ──
+    # ── 管理端：发码 / 批次 / 作废 / 列表 / CSV 导出 / 统计 / 审计 ──
 
     @app.post("/api/v1/admin/redeem-codes")
     def create_redeem_codes(
         body: AdminRedeemCodesRequest,
-        x_admin_token: str = Header(default=""),
+        _admin: None = Depends(_require_admin),
         session: Session = Depends(db.get_db),
     ) -> dict:
-        settings = get_settings()
-        if not settings.admin_token:
-            raise HTTPException(503, "管理端未配置 ADMIN_TOKEN")
-        if not x_admin_token or not secrets.compare_digest(x_admin_token, settings.admin_token):
-            raise HTTPException(401, "管理口令不正确")
+        now = utcnow()
         expires_at = (
-            utcnow() + dt.timedelta(days=body.expires_days) if body.expires_days else None
+            now + dt.timedelta(days=body.expires_days) if body.expires_days else None
         )
+        batch_name = (body.batch_name or "").strip() or f"批次 {now:%Y%m%d-%H%M}"
+        source = (body.source or "").strip() or None
+        batch: RedeemBatch | None = None
+        for _ in range(5):
+            candidate = _new_batch_id(now)
+            if session.get(RedeemBatch, candidate) is not None:
+                continue
+            try:
+                with session.begin_nested():
+                    batch = RedeemBatch(
+                        id=candidate,
+                        name=batch_name[:80],
+                        note=body.batch_note,
+                        source=source,
+                        created_at=now,
+                        expires_at=expires_at,
+                        created_by="admin-http",
+                    )
+                    session.add(batch)
+                    session.flush()
+                break
+            except IntegrityError:
+                batch = None
+                continue
+        if batch is None:
+            session.rollback()
+            raise HTTPException(500, "批次生成失败，请稍后重试")
+
+        batch_id = batch.id
         codes: list[str] = []
         for _ in range(body.count):
-            # 128bit 兑换码（CG- + 32 位 hex），唯一性检查 + 唯一约束重试兜底
             created = False
             for _try in range(10):
                 code = "CG-" + secrets.token_hex(16).upper()
@@ -950,7 +1254,13 @@ def _register_routes(app: FastAPI) -> None:
                 try:
                     with session.begin_nested():
                         session.add(
-                            RedeemCode(code=code, note=body.note, expires_at=expires_at)
+                            RedeemCode(
+                                code=code,
+                                batch_id=batch_id,
+                                note=body.note,
+                                created_at=now,
+                                expires_at=expires_at,
+                            )
                         )
                         session.flush()
                     created = True
@@ -961,8 +1271,397 @@ def _register_routes(app: FastAPI) -> None:
                 session.rollback()
                 raise HTTPException(500, "兑换码生成失败，请稍后重试")
             codes.append(code)
+
+        session.add(
+            _audit_entry(
+                action="create_batch",
+                batch_id=batch_id,
+                entity_type="redeem_batch",
+                entity_id=batch_id,
+                detail={"count": len(codes), "expires_days": body.expires_days},
+                request_id=_admin_request_id(),
+            )
+        )
         session.commit()
-        return {"codes": codes}
+        return {
+            "batch_id": batch_id,
+            "batch_name": batch.name,
+            "codes": codes,
+            "count": len(codes),
+            "expires_at": expires_at,
+            "created_at": now,
+        }
+
+    @app.get("/api/v1/admin/batches")
+    def list_batches(
+        limit: int = 20,
+        offset: int = 0,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        limit, offset = _admin_pagination(limit, offset)
+        now = utcnow()
+        total = session.scalar(select(func.count(RedeemBatch.id))) or 0
+        batches = session.scalars(
+            select(RedeemBatch)
+            .order_by(RedeemBatch.created_at.desc(), RedeemBatch.id.asc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        counts = _batch_counts(session, [b.id for b in batches], now)
+        return {
+            "total": total,
+            "items": [_batch_payload(b, counts[b.id]) for b in batches],
+        }
+
+    @app.get("/api/v1/admin/batches/{batch_id}")
+    def get_batch(
+        batch_id: str,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        batch = session.get(RedeemBatch, batch_id)
+        if batch is None:
+            raise HTTPException(404, "批次不存在")
+        counts = _batch_counts(session, [batch.id], utcnow())[batch.id]
+        payload = _batch_payload(batch, counts)
+        payload["used_rate"] = (
+            round(counts["used"] / counts["total"], 4) if counts["total"] else 0.0
+        )
+        return payload
+
+    @app.post("/api/v1/admin/batches/{batch_id}/void")
+    def void_batch(
+        batch_id: str,
+        body: AdminVoidBatchRequest,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        if session.get(RedeemBatch, batch_id) is None:
+            raise HTTPException(404, "批次不存在")
+        reason = (body.reason or "").strip() or None
+        now = utcnow()
+        # 仅作废未使用且尚未作废的码；已使用码绝不作废，重复调用幂等
+        result = session.execute(
+            update(RedeemCode)
+            .where(
+                RedeemCode.batch_id == batch_id,
+                RedeemCode.used_at.is_(None),
+                RedeemCode.voided_at.is_(None),
+            )
+            .values(voided_at=now, void_reason=reason)
+        )
+        voided_count = int(result.rowcount or 0)
+        skipped_used_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(RedeemCode)
+                .where(
+                    RedeemCode.batch_id == batch_id,
+                    RedeemCode.used_at.is_not(None),
+                )
+            )
+            or 0
+        )
+        session.add(
+            _audit_entry(
+                action="void_batch",
+                batch_id=batch_id,
+                entity_type="redeem_batch",
+                entity_id=batch_id,
+                detail={
+                    "voided_count": voided_count,
+                    "skipped_used_count": skipped_used_count,
+                    "reason": reason,
+                },
+                request_id=_admin_request_id(),
+            )
+        )
+        session.commit()
+        return {
+            "batch_id": batch_id,
+            "voided_count": voided_count,
+            "skipped_used_count": skipped_used_count,
+        }
+
+    @app.get("/api/v1/admin/redeem-codes")
+    def list_redeem_codes(
+        batch_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        limit, offset = _admin_pagination(limit, offset)
+        status_filter = _admin_status_filter(status)
+        now = utcnow()
+        filters = []
+        if batch_id:
+            filters.append(RedeemCode.batch_id == batch_id)
+        if status_filter:
+            filters.append(_status_condition(status_filter, now))
+        total = session.scalar(
+            select(func.count()).select_from(RedeemCode).where(*filters)
+        ) or 0
+        rows = session.scalars(
+            select(RedeemCode)
+            .where(*filters)
+            .order_by(RedeemCode.created_at.desc(), RedeemCode.code.asc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        return {
+            "total": total,
+            "items": [
+                {
+                    "masked_code": _mask_code(row.code),
+                    "batch_id": row.batch_id,
+                    "status": _derive_status_value(row, now),
+                    "note": row.note,
+                    "created_at": row.created_at,
+                    "expires_at": row.expires_at,
+                    "used_at": row.used_at,
+                    "voided_at": row.voided_at,
+                    "void_reason": row.void_reason,
+                }
+                for row in rows
+            ],
+        }
+
+    @app.post("/api/v1/admin/redeem-codes/void")
+    def void_redeem_codes(
+        body: AdminVoidCodesRequest,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        codes = list(dict.fromkeys(body.codes))
+        if not codes:
+            raise HTTPException(400, "请提供要作废的兑换码")
+        reason = (body.reason or "").strip() or None
+        now = utcnow()
+        voided: list[str] = []
+        skipped: list[str] = []
+        fingerprints: list[str] = []
+        for code in codes:
+            result = session.execute(
+                update(RedeemCode)
+                .where(
+                    RedeemCode.code == code,
+                    RedeemCode.used_at.is_(None),
+                    RedeemCode.voided_at.is_(None),
+                )
+                .values(voided_at=now, void_reason=reason)
+            )
+            masked = _mask_code(code)
+            if result.rowcount == 1:
+                voided.append(masked)
+                fingerprints.append(_code_fingerprint(code))
+            else:
+                # 不存在/已使用/已作废统一记为 skipped，不区分原因避免枚举
+                skipped.append(masked)
+        session.add(
+            _audit_entry(
+                action="void_codes",
+                entity_type="redeem_code_batch",
+                detail={
+                    "voided_count": len(voided),
+                    "skipped_count": len(skipped),
+                    "reason": reason,
+                    "fingerprints": fingerprints,
+                },
+                request_id=_admin_request_id(),
+            )
+        )
+        session.commit()
+        return {
+            "voided": voided,
+            "skipped": skipped,
+            "voided_count": len(voided),
+            "skipped_count": len(skipped),
+        }
+
+    @app.get("/api/v1/admin/redeem-codes/export")
+    def export_redeem_codes(
+        batch_id: str | None = None,
+        status: str | None = None,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> Response:
+        status_filter = _admin_status_filter(status)
+        now = utcnow()
+        filters = []
+        if batch_id:
+            filters.append(RedeemCode.batch_id == batch_id)
+        if status_filter:
+            filters.append(_status_condition(status_filter, now))
+        total = int(
+            session.scalar(
+                select(func.count()).select_from(RedeemCode).where(*filters)
+            )
+            or 0
+        )
+        if total > ADMIN_EXPORT_MAX_ROWS:
+            raise HTTPException(400, "导出行数超过上限 5000，请增加过滤条件")
+        rows = session.execute(
+            select(RedeemCode, RedeemBatch.name)
+            .outerjoin(RedeemBatch, RedeemCode.batch_id == RedeemBatch.id)
+            .where(*filters)
+            .order_by(RedeemCode.created_at.desc(), RedeemCode.code.asc())
+        ).all()
+        buf = io.StringIO(newline="")
+        buf.write("\ufeff")
+        writer = csv.writer(buf, lineterminator="\r\n")
+        writer.writerow(
+            [
+                "code",
+                "batch_id",
+                "batch_name",
+                "note",
+                "status",
+                "created_at",
+                "expires_at",
+                "used_at",
+                "voided_at",
+            ]
+        )
+        for row, batch_name in rows:
+            values = [
+                row.code,
+                row.batch_id,
+                batch_name or "",
+                row.note,
+                _derive_status_value(row, now),
+                _iso_utc(row.created_at),
+                _iso_utc(row.expires_at),
+                _iso_utc(row.used_at),
+                _iso_utc(row.voided_at),
+            ]
+            writer.writerow([_csv_cell(value) for value in values])
+        body = buf.getvalue()
+        session.add(
+            _audit_entry(
+                action="export",
+                batch_id=batch_id or None,
+                entity_type="redeem_code",
+                detail={
+                    "filters": {
+                        "batch_id": batch_id or None,
+                        "status": status_filter,
+                    },
+                    "rows": total,
+                },
+                request_id=_admin_request_id(),
+            )
+        )
+        session.commit()
+        filename = f"redeem-codes-{now:%Y%m%d-%H%M}.csv"
+        return Response(
+            content=body,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/v1/admin/stats")
+    def admin_stats(
+        batch_id: str | None = None,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        now = utcnow()
+        filters = []
+        if batch_id:
+            filters.append(RedeemCode.batch_id == batch_id)
+        row = session.execute(
+            select(
+                func.count(RedeemCode.code),
+                func.sum(case((_status_condition("unused", now), 1), else_=0)),
+                func.sum(case((_status_condition("used", now), 1), else_=0)),
+                func.sum(case((_status_condition("expired", now), 1), else_=0)),
+                func.sum(case((_status_condition("voided", now), 1), else_=0)),
+            ).where(*filters)
+        ).one()
+        total = int(row[0] or 0)
+        unused, used, expired, voided = [int(value or 0) for value in row[1:]]
+        expiring_7d = int(
+            session.scalar(
+                select(func.count())
+                .select_from(RedeemCode)
+                .where(
+                    *filters,
+                    RedeemCode.used_at.is_(None),
+                    RedeemCode.voided_at.is_(None),
+                    RedeemCode.expires_at.is_not(None),
+                    RedeemCode.expires_at > now,
+                    RedeemCode.expires_at <= now + dt.timedelta(days=7),
+                )
+            )
+            or 0
+        )
+        batches_total = int(
+            session.scalar(select(func.count(RedeemBatch.id))) or 0
+        )
+        return {
+            "total": total,
+            "by_status": {
+                "unused": unused,
+                "used": used,
+                "expired": expired,
+                "voided": voided,
+            },
+            "redeemed_rate": round(used / total, 4) if total else 0.0,
+            "expiring_7d": expiring_7d,
+            "batches": {"total": batches_total},
+        }
+
+    @app.get("/api/v1/admin/audit")
+    def list_audit_logs(
+        action: str | None = None,
+        batch_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        _admin: None = Depends(_require_admin),
+        session: Session = Depends(db.get_db),
+    ) -> dict:
+        limit, offset = _admin_pagination(limit, offset)
+        action_filter = action or None
+        if action_filter and action_filter not in AUDIT_ACTIONS:
+            raise HTTPException(400, "action 参数无效")
+        filters = []
+        if action_filter:
+            filters.append(AuditLog.action == action_filter)
+        if batch_id:
+            filters.append(AuditLog.batch_id == batch_id)
+        total = session.scalar(
+            select(func.count()).select_from(AuditLog).where(*filters)
+        ) or 0
+        rows = session.scalars(
+            select(AuditLog)
+            .where(*filters)
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        return {
+            "total": total,
+            "items": [
+                {
+                    "id": item.id,
+                    "created_at": item.created_at,
+                    "action": item.action,
+                    "actor": item.actor,
+                    "batch_id": item.batch_id,
+                    "entity_type": item.entity_type,
+                    "entity_id": item.entity_id,
+                    "detail": item.detail,
+                    "request_id": item.request_id,
+                }
+                for item in rows
+            ],
+        }
 
     # ── 模拟支付（演示解锁，MVP 无真实支付通道） ──
 
