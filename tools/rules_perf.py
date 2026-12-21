@@ -2,7 +2,7 @@
 """M2 C 线规则安全性能门禁（方案 v1.1 §3.4 对齐版）。
 
 固定系统上限：MAX_TEXT_CHARS=200000，MAX_BLOCK_CHARS=50000。
-对 5 类 worst-case 200000 字输入运行全部 64 条规则：
+对 5 类 worst-case 200000 字输入运行全部 69 条规则：
 - 每条输入由独立子进程执行，整次全量硬超时 10.0s（父进程按进程组 kill）；
 - 单规则单次 match 在独立 fork 子进程中执行，硬超时 2.0s（超时 kill 并记录）；
 - 单规则 50ms 仅软告警；
@@ -38,7 +38,7 @@ DEFAULT_MAX_BLOCK_CHARS = MAX_BLOCK_CHARS
 SOFT_RULE_SECONDS = 0.05
 HARD_RULE_SECONDS = 2.0
 HARD_TOTAL_SECONDS = 10.0
-REQUIRED_RULE_COUNT = 64
+REQUIRED_RULE_COUNT = 69
 SLOWEST_TOP_N = 5
 
 _STRESS_PHRASE = (
@@ -155,7 +155,7 @@ def run_worker_sample(
     hard_total_seconds: float = HARD_TOTAL_SECONDS,
     progress_path: str | None = None,
 ) -> dict[str, Any]:
-    """单个 worst-case 输入的独立子进程主体（64 条规则逐条 fork 硬超时）。"""
+    """单个 worst-case 输入的独立子进程主体（69 条规则逐条 fork 硬超时）。"""
     started_total = time.perf_counter()
     rules = load_rules()
     raw_samples = build_worst_case_samples(max_chars)
@@ -201,7 +201,7 @@ def run_worker_sample(
     )[:SLOWEST_TOP_N]
     tested_ids = {item["rule_id"] for item in rule_results}
     checks = {
-        "all_64_rules_tested": len(rules) == REQUIRED_RULE_COUNT
+        "all_69_rules_tested": len(rules) == REQUIRED_RULE_COUNT
         and len(rule_results) == REQUIRED_RULE_COUNT
         and tested_ids == {rule.id for rule in rules},
         "no_rule_hard_violations": len(hard_violations) == 0,
@@ -292,7 +292,7 @@ def _timeout_sample_result(
                 "seconds": round(hard_total_seconds, 6),
                 "limit_seconds": hard_total_seconds,
                 "last_rule": last.get("rule_id") if last else None,
-                "error": f"全量 64 规则一次输入超过 {hard_total_seconds}s，进程组已 kill",
+                "error": f"全量 69 规则一次输入超过 {hard_total_seconds}s，进程组已 kill",
             }
         ],
         "slowest_rules": sorted(
@@ -301,7 +301,7 @@ def _timeout_sample_result(
         "per_rule_seconds": {item["rule_id"]: item["seconds"] for item in results},
         "rule_results": results,
         "checks": {
-            "all_64_rules_tested": len(results) == REQUIRED_RULE_COUNT
+            "all_69_rules_tested": len(results) == REQUIRED_RULE_COUNT
             and tested_ids == {item["rule_id"] for item in results if item["rule_id"]},
             "no_rule_hard_violations": False,
             "full_pass_under_hard_total": False,
@@ -482,11 +482,11 @@ def run_benchmark(
         ),
         "hard_rule_limit_policy": 0 < hard_rule_seconds <= HARD_RULE_SECONDS,
         "hard_total_limit_policy": 0 < hard_total_seconds <= HARD_TOTAL_SECONDS,
-        "all_64_rules_tested": len(sample_results) == len(names)
+        "all_69_rules_tested": len(sample_results) == len(names)
         and all(
             s.get("rule_count") == REQUIRED_RULE_COUNT
             and s.get("rules_tested") == REQUIRED_RULE_COUNT
-            and s.get("checks", {}).get("all_64_rules_tested") is True
+            and s.get("checks", {}).get("all_69_rules_tested") is True
             for s in sample_results
         ),
         "slowest_run_under_hard_rule": (

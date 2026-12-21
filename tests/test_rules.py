@@ -26,8 +26,8 @@ def _hit_ids(text: str, scenario: str) -> list[str]:
 
 def test_rule_library_schema_and_size():
     rules = load_rules()
-    # M2 目标 64 条规则（≥60 门槛）
-    assert len(rules) == 64
+    # M2 目标 69 条规则（≥60 门槛）
+    assert len(rules) == 69
     ids = [r.id for r in rules]
     assert len(ids) == len(set(ids))
     for r in rules:

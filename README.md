@@ -18,7 +18,7 @@ app/
   split.py            条款切分（带页码）
   rules/
     engine.py         规则加载、场景识别、正则匹配、否定语境排除
-    rules.json        规则库（当前 64 条，M2 评测集与评测脚本见 `tools/eval_rules.py`、`tests/eval/dev_cases.jsonl`）
+    rules.json        规则库（当前 69 条，M2 评测集与评测脚本见 `tools/eval_rules.py`、`tests/eval/dev_cases.jsonl`）
   services/
     review.py         OpenAI 兼容 LLM 调用（DeepSeek 默认；无 key 自动降级）
     pipeline.py       流水线：解析→切分→规则→模型→引用校验(重试一次)→合并去重→报告落库→清理
@@ -152,9 +152,9 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 - 场景识别按 `rules/engine.py` 的 `SCENARIO_KEYWORDS` 打分，0 分归「通用」；匹配时会过滤 `scenario` 相同或「通用」的规则。
 - 新增规则后**重启 API/worker**（规则加载有进程内缓存；JSON 写错或正则非法会在启动/首次加载时报错并指出规则 id）。
 - 否定语境（如「押金无息全额退还」「乙方不得转租」「试用期不超过六个月」）必须写进 `negations`，避免误报。
-- 当前 64 条：租房 15（Z01–Z15）、劳动 13（L01–L13）、保险 9（B01–B07/B09/B10）、培训贷 9（T01–T09）、健身/预付 9（F01–F09）、通用 9（G01–G09）；其中 high 34 条。
+- 当前 69 条（v1.3 冻结，规则库 `version=v2`）：租房 17（Z01–Z17）、劳动 15（L01–L15）、保险 9（B01–B07/B09/B10）、培训贷 9（T01–T09）、健身/预付 10（F01–F10）、通用 9（G01–G09）；其中 high 39、medium 26、low 4。
 - 规则正则静态安全：加载规则时拒绝回溯引用（`\1` / `(?P=name)`）、嵌套无界量词（如 `(a+)+`、`(a+){2,}`）、无界量词包裹可空或首字符重叠交替（如 `(?:a|aa)+`、`(?:foo|foobar)+`）；实现见 `app/rules/safety.py`，违规时启动/首次加载即报规则 id。
-- 规则安全基准：`python tools/rules_perf.py`（兼容入口 `tools/rule_safety_bench.py`；`tests/test_rules_safety.py` 以独立子进程硬超时兜底）生成 5 类固定上限样本（`MAX_TEXT_CHARS`=200000、单块 `MAX_BLOCK_CHARS`=50000；`a^n`、长空白、重复标点、嵌套否定、关键词堆叠），逐条运行 64 条规则共 320 次；单规则 50ms 仅软告警，单规则单样本硬上限 2.0s、单样本全量硬上限 10.0s（单个 worst-case 输入 10.0s），超限或超时直接失败并输出逐规则进度/最慢规则（`slowest_rule` / `slowest_single_run` / top5）。静态安全门禁 `python tools/rules_lint.py --json-out ...` 检查重复 ID、回溯引用、lookaround 需显式例外、无界通配后接可重叠重复等，覆盖 64 规则 375 项 pattern/negation 检查。
+- 规则安全基准：`python tools/rules_perf.py`（兼容入口 `tools/rule_safety_bench.py`；`tests/test_rules_safety.py` 以独立子进程硬超时兜底）生成 5 类固定上限样本（`MAX_TEXT_CHARS`=200000、单块 `MAX_BLOCK_CHARS`=50000；`a^n`、长空白、重复标点、嵌套否定、关键词堆叠），逐条运行 69 条规则共 345 次；单规则 50ms 仅软告警，单规则单样本硬上限 2.0s、单样本全量硬上限 10.0s（单个 worst-case 输入 10.0s），超限或超时直接失败并输出逐规则进度/最慢规则（`slowest_rule` / `slowest_single_run` / top5）。静态安全门禁 `python tools/rules_lint.py --json-out ...` 检查重复 ID、回溯引用、lookaround 需显式例外、无界通配后接可重叠重复等，覆盖 69 规则 589 项 pattern/negation 检查。
 - 规则评测：`python tools/eval_rules.py`（默认读取 `tests/eval/dev_cases.jsonl`，可用 `--cases <path> --label holdout --json-out <file>` 运行 QA 独立 holdout）；字段 `expected_rules` 为完整应命中集合，`forbidden_rules` 为其中禁止命中子集，`severity_expect` 为等级断言（`any` 或须与 expected 规则 severity 一致），负例可用 `negative_for` 显式归属规则；重复/未知规则 id、expected 与 forbidden 相交、非法 severity_expect 均报错。
 - 评测阈值全部为硬门禁：总体正例召回 ≥0.90、高风险召回 ≥0.95、否定/负例误报率 ≤0.10、整体 precision ≥0.85、每条规则至少 1 条正例、每条规则至少 1 条 dev 负例、规则数 ≥60；报告记录 label、cases/rules 文件 SHA-256、代码 HEAD SHA 与逐规则指标。QA holdout 缺失判未通过，不 skip。
 
@@ -167,7 +167,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/admin/redeem-codes \
 
 ## 已知限制与后续（W4 方向）
 
-- 规则库已扩充到 64 条（租房/劳动/保险/培训贷/健身预付/通用），配套 dev 评测集、评测脚本与正则安全测试；QA 独立 holdout 由 QA 终验运行。
+- 规则库已扩充到 69 条（租房/劳动/保险/培训贷/健身预付/通用），配套 dev 评测集、评测脚本与正则安全测试；QA 独立 holdout 由 QA 终验运行。
 - 真实微信小程序登录需要 `WX_APPID`、`WX_SECRET`；未配置时默认拒绝（503），仅显式开启 `DEV_AUTH_ENABLED=true` 的本地/测试环境走 dev 回落。
 - 真实支付未接入：当前用兑换码 / 条件开启的 `MOCK-PAY` / `/mock-pay` 闭环；`ALLOW_MOCK_PAYMENT` 默认关闭。
 - VLM 兜底仅实现了图片转录调用路径，尚未用真实 key 做端到端质量验证；无 `VLM_API_KEY` 时共用 `LLM_*` 配置。

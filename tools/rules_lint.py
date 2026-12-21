@@ -25,7 +25,7 @@ if str(ROOT) not in sys.path:
 from app.rules import RULES_PATH  # noqa: E402
 from app.rules.safety import LOOKAROUND_EXCEPTIONS, regex_safety_issues  # noqa: E402
 
-REQUIRED_RULES = 64
+REQUIRED_RULES = 69
 
 
 def load_raw_rules(path: str | Path) -> list[dict[str, Any]]:
@@ -126,7 +126,7 @@ def lint_rule_file(path: str | Path = RULES_PATH) -> dict[str, Any]:
 
     total_checks = pattern_count + negation_count
     checks = {
-        "rule_count_is_64": len(raw_rules) == REQUIRED_RULES,
+        "rule_count_is_69": len(raw_rules) == REQUIRED_RULES,
         "all_patterns_and_negations_checked": total_checks > 0
         and total_checks == pattern_count + negation_count,
         "no_unsafe_regex": len(failures) == 0,

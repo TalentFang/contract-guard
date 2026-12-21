@@ -18,13 +18,14 @@ RULES_FILE = ROOT / "app" / "rules" / "rules.json"
 DEV_CASES = ROOT / "tests" / "eval" / "dev_cases.jsonl"
 
 TARGET_DISTRIBUTION = {
-    "租房": 15,
-    "劳动": 13,
+    "租房": 17,
+    "劳动": 15,
     "保险": 9,
     "培训贷": 9,
-    "健身/预付": 9,
+    "健身/预付": 10,
     "通用": 9,
 }
+V2_NEW_RULE_IDS = {"Z16", "Z17", "L14", "L15", "F10"}
 BASELINE_32_IDS = {
     *(f"Z{i:02d}" for i in range(1, 10)),
     *(f"L{i:02d}" for i in range(1, 8)),
@@ -48,28 +49,49 @@ def _write_cases(path: Path, rows: list[dict]) -> Path:
     return path
 
 
-def test_rule_library_has_64_rules():
+def test_rule_library_has_69_rules_v2_metadata():
     payload = _rules_payload()
     rules = payload["rules"]
     ids = [r["id"] for r in rules]
     assert len(rules) >= 60
-    assert len(rules) == 64
+    assert len(rules) == 69
     assert len(ids) == len(set(ids))
-    assert "64" in str(payload.get("source", "")) + str(payload.get("note", ""))
+    assert payload.get("version") == "v2"
+    assert "69" in str(payload.get("source", "")) + str(payload.get("note", ""))
+    assert V2_NEW_RULE_IDS <= set(ids)
+    assert "B08" not in ids
     # 现有 32 条规则保留不删除
     assert BASELINE_32_IDS <= set(ids)
     counts = Counter(r["scenario"] for r in rules)
     assert dict(counts) == TARGET_DISTRIBUTION
     severities = Counter(r["severity"] for r in rules)
     assert set(severities) == {"high", "medium", "low"}
-    assert severities["high"] >= 34
+    assert severities == {"high": 39, "medium": 26, "low": 4}
     assert counts["通用"] >= 1
+    expected_ids_by_scenario = {
+        "租房": {f"Z{i:02d}" for i in range(1, 18)},
+        "劳动": {f"L{i:02d}" for i in range(1, 16)},
+        "保险": {f"B{i:02d}" for i in range(1, 8)} | {"B09", "B10"},
+        "培训贷": {f"T{i:02d}" for i in range(1, 10)},
+        "健身/预付": {f"F{i:02d}" for i in range(1, 11)},
+        "通用": {f"G{i:02d}" for i in range(1, 10)},
+    }
+    for scenario, expected_ids in expected_ids_by_scenario.items():
+        actual_ids = {r["id"] for r in rules if r["scenario"] == scenario}
+        assert actual_ids == expected_ids, (scenario, sorted(expected_ids - actual_ids), sorted(actual_ids - expected_ids))
+    for rid in V2_NEW_RULE_IDS:
+        rule = next(r for r in rules if r["id"] == rid)
+        assert rule["severity"] == "high"
+    for rule in rules:
+        assert rule["patterns"] and rule["negations"], rule["id"]
+        assert rule["keywords"] and rule["explain"] and rule["fix"], rule["id"]
+        assert all(isinstance(p, str) and p.strip() for p in rule["patterns"] + rule["negations"]), rule["id"]
 
 
 def test_development_eval_meets_thresholds():
     result = evaluate(DEV_CASES)
     overall = result["overall"]
-    assert result["rule_count"] == 64
+    assert result["rule_count"] == 69
     assert result["case_count"] >= 160
     assert result["checks"]["all_rules_covered"] is True
     assert result["checks"]["precision_ok"] is True
@@ -101,10 +123,10 @@ def test_dev_cases_schema_and_type_distribution():
     cases = load_cases(DEV_CASES)
     types = Counter(c["type"] for c in cases)
     assert set(types) == {"positive", "paraphrase", "negation", "hard_negative"}
-    assert types["positive"] >= 64
+    assert types["positive"] >= 69
     assert types["negation"] + types["hard_negative"] >= 128
     scenarios = {c["scenario"] for c in cases}
-    assert len(scenarios) == 6
+    assert scenarios == {"rental", "labor", "insurance", "training_loan", "fitness", "general"}
     rule_ids = {r["id"] for r in _rules_payload()["rules"]}
     negative_covered: set[str] = set()
     for case in cases:
@@ -183,7 +205,13 @@ def test_precision_and_negative_coverage_are_hard_gates():
     negative_gate = evaluate(DEV_CASES, min_negative_per_rule=3)
     assert negative_gate["checks"]["negative_coverage_ok"] is False
     assert negative_gate["checks"]["passed"] is False
-    assert len(negative_gate["negative_coverage_gaps"]) == 64
+    assert len(negative_gate["rules"]) == 69
+    gaps = set(negative_gate["negative_coverage_gaps"])
+    expected_gaps = {
+        st["rule_id"] for st in negative_gate["rules"] if st["negative_support"] < 3
+    }
+    assert gaps == expected_gaps
+    assert "Z16" in gaps
 
 
 def test_eval_cli_runs_and_writes_json(tmp_path):

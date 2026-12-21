@@ -32,7 +32,7 @@ LINT = ROOT / "tools" / "rules_lint.py"
 
 def test_all_rule_patterns_pass_static_safety_check():
     rules = load_rules()
-    assert len(rules) == 64
+    assert len(rules) == 69
     for rule in rules:
         assert len(rule.compiled) == len(rule.patterns)
         assert len(rule.compiled_negations) == len(rule.negations)
@@ -86,7 +86,7 @@ def test_safe_regex_patterns_allowed(pattern):
     assert regex_safety_issues(pattern) == []
 
 
-def test_rules_lint_cli_checks_all_64_patterns_and_negations(tmp_path):
+def test_rules_lint_cli_checks_all_69_patterns_and_negations(tmp_path):
     out = tmp_path / "lint.json"
     proc = subprocess.run(
         [sys.executable, str(LINT), "--json-out", str(out)],
@@ -100,11 +100,11 @@ def test_rules_lint_cli_checks_all_64_patterns_and_negations(tmp_path):
     rules = load_rules()
     expected_patterns = sum(len(r.patterns) for r in rules)
     expected_negations = sum(len(r.negations) for r in rules)
-    assert data["rule_count"] == 64
+    assert data["rule_count"] == 69
     assert data["pattern_count"] == expected_patterns
     assert data["negation_count"] == expected_negations
     assert data["total_checks"] == expected_patterns + expected_negations
-    assert data["checks"]["rule_count_is_64"] is True
+    assert data["checks"]["rule_count_is_69"] is True
     assert data["checks"]["all_patterns_and_negations_checked"] is True
     assert data["checks"]["no_unsafe_regex"] is True
     assert data["checks"]["passed"] is True
@@ -113,7 +113,7 @@ def test_rules_lint_cli_checks_all_64_patterns_and_negations(tmp_path):
     assert len(exceptions) == 1
     assert exceptions[0]["rule_id"] == "B03"
     assert exceptions[0]["pattern"] == "(?<!不)保证续保"
-    assert "[rules-lint] rules=64" in proc.stdout
+    assert "[rules-lint] rules=69" in proc.stdout
 
 
 def test_rules_lint_cli_fails_with_rule_id_pattern_and_issue(tmp_path):
@@ -252,9 +252,9 @@ def test_rules_perf_full_bench_and_slowest_output(tmp_path):
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["max_text_chars"] == 200000
     assert data["max_block_chars"] == 50000
-    assert data["rule_count"] == 64
-    assert data["rule_runs"] == 64 * 5
-    assert data["expected_rule_runs"] == 64 * 5
+    assert data["rule_count"] == 69
+    assert data["rule_runs"] == 69 * 5
+    assert data["expected_rule_runs"] == 69 * 5
     assert data["hard_rule_threshold_seconds"] == 2.0
     assert data["hard_rule_threshold_ms"] == 2000.0
     assert data["hard_total_threshold_seconds"] == 10.0
@@ -263,17 +263,17 @@ def test_rules_perf_full_bench_and_slowest_output(tmp_path):
     assert checks["system_text_limit_fixed"] is True
     assert checks["hard_rule_limit_policy"] is True
     assert checks["hard_total_limit_policy"] is True
-    assert checks["all_64_rules_tested"] is True
+    assert checks["all_69_rules_tested"] is True
     assert checks["slowest_run_under_hard_rule"] is True
     assert checks["total_under_hard_limit"] is True
     assert checks["passed"] is True
     assert len(data["samples"]) == 5
     for sample in data["samples"]:
         assert sample["chars"] == 200000
-        assert sample["rules_tested"] == 64
+        assert sample["rules_tested"] == 69
         assert sample["timed_out"] is False
         assert sample["full_pass_seconds"] <= 10.0
-        assert len(sample["per_rule_seconds"]) == 64
+        assert len(sample["per_rule_seconds"]) == 69
         assert sample["checks"]["passed"] is True
     assert data["slowest_rule"]["rule_id"] in data["per_rule_total_seconds"]
     assert data["slowest_rule"]["rule_id"]
@@ -318,8 +318,8 @@ def test_rules_perf_single_rule_hard_timeout_kills_child(tmp_path):
     assert proc.returncode == 1
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["sample"] == "repeat_a"
-    assert data["rules_tested"] == 64
-    assert data["checks"]["all_64_rules_tested"] is True
+    assert data["rules_tested"] == 69
+    assert data["checks"]["all_69_rules_tested"] is True
     assert data["checks"]["no_rule_hard_violations"] is False
     assert data["checks"]["passed"] is False
     assert len(data["hard_violations"]) >= 1
