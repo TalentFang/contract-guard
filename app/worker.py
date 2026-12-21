@@ -15,7 +15,7 @@ from sqlalchemy import update
 from . import db
 from .config import Settings, get_settings, validate_runtime_settings
 from .models import Job
-from .services.pipeline import cleanup_expired, process_job
+from .services.pipeline import cleanup_events, cleanup_expired, process_job
 
 logger = logging.getLogger("app.worker")
 
@@ -81,6 +81,12 @@ def run_forever(
                 logger.info("startup cleanup removed %s expired jobs", removed)
         except Exception:  # noqa: BLE001 —— 启动清理失败不应让 worker 退出，后续周期会重试
             logger.exception("startup cleanup failed")
+        try:
+            removed_events = cleanup_events(settings)
+            if removed_events:
+                logger.info("startup cleanup removed %s expired events", removed_events)
+        except Exception:  # noqa: BLE001
+            logger.exception("startup event cleanup failed")
     poll = max(0.2, settings.worker_poll_seconds)
     processed = 0
     last_cleanup = time.monotonic()
@@ -99,6 +105,12 @@ def run_forever(
                 removed = cleanup_expired(settings)
                 if removed:
                     logger.info("cleanup removed %s expired jobs", removed)
+                try:
+                    removed_events = cleanup_events(settings)
+                    if removed_events:
+                        logger.info("cleanup removed %s expired events", removed_events)
+                except Exception:  # noqa: BLE001
+                    logger.exception("event cleanup failed")
                 last_cleanup = time.monotonic()
         except Exception:  # noqa: BLE001 —— 单轮异常不退出 worker
             logger.exception("worker iteration failed")

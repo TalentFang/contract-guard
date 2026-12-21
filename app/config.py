@@ -92,6 +92,16 @@ class Settings(BaseSettings):
     # 管理接口（/api/v1/admin/*）全局限流：默认 60 次/分钟/IP，范围 1..1000
     rate_limit_admin_per_minute: int = Field(default=60, ge=1, le=1000)
 
+    # M2 埋点留存/查询/协议配置
+    event_retention_days: int = 180
+    analytics_min_cohort_size: int = 5
+    analytics_funnel_window_days: int = 7
+    analytics_anon_rotate_days: int = 180
+    # 可选扩展 ID 白名单（逗号分隔，chrome-extension ID 32 位 a-p / moz-extension UUID）；空=仅校验格式
+    analytics_extension_ids: str = ""
+    events_max_body_bytes: int = 16384
+    event_cleanup_batch_size: int = 500
+
     # 微信小程序登录：未配置 WX_APPID/WX_SECRET 时，仅显式开启 DEV_AUTH_ENABLED 才允许 dev 回落
     wx_appid: str = ""
     wx_secret: str = ""
@@ -203,6 +213,32 @@ def _production_violations(settings: Settings) -> list[str]:
     db_url = (settings.database_url or "").strip().lower()
     if not db_url.startswith("postgresql"):
         problems.append("DATABASE_URL 在 production 下必须使用 PostgreSQL（禁止 SQLite）")
+    problems.extend(_analytics_config_problems(settings))
+    return problems
+
+
+def _analytics_config_problems(settings: Settings) -> list[str]:
+    """M2 埋点配置范围校验（返回原因，不含任何敏感值）。"""
+    checks = [
+        ("RATE_LIMIT_ADMIN_PER_MINUTE", settings.rate_limit_admin_per_minute, 1, 1000),
+        ("EVENT_RETENTION_DAYS", settings.event_retention_days, 1, 3650),
+        ("AUDIT_RETENTION_DAYS", settings.audit_retention_days, 1, 3650),
+        ("ANALYTICS_MIN_COHORT_SIZE", settings.analytics_min_cohort_size, 0, 1000),
+        ("ANALYTICS_FUNNEL_WINDOW_DAYS", settings.analytics_funnel_window_days, 1, 30),
+        ("ANALYTICS_ANON_ROTATE_DAYS", settings.analytics_anon_rotate_days, 1, 3650),
+        ("EVENTS_MAX_BODY_BYTES", settings.events_max_body_bytes, 1024, 65536),
+        ("EVENT_CLEANUP_BATCH_SIZE", settings.event_cleanup_batch_size, 1, 5000),
+    ]
+    problems: list[str] = []
+    for name, value, low, high in checks:
+        if not isinstance(value, int) or value < low or value > high:
+            problems.append(f"{name} 超出允许范围 {low}..{high}")
+    ext_ids = [x.strip().lower() for x in (settings.analytics_extension_ids or "").split(",") if x.strip()]
+    import re as _re
+    for ext_id in ext_ids:
+        if _re.fullmatch(r"[a-p]{32}", ext_id) is None and _re.fullmatch(r"[0-9a-f-]{36}", ext_id) is None:
+            problems.append("ANALYTICS_EXTENSION_IDS 含非法扩展 ID")
+            break
     return problems
 
 
@@ -234,6 +270,8 @@ def _production_warnings(settings: Settings) -> list[str]:
         warnings.append("WX_APPID/WX_SECRET 未配置，微信登录将不可用")
     if not (settings.llm_api_key or "").strip():
         warnings.append("LLM_API_KEY 未配置，模型补充审查不可用（仅规则引擎模式）")
+    if settings.analytics_min_cohort_size <= 0:
+        warnings.append("ANALYTICS_MIN_COHORT_SIZE 未开启，埋点查询可能暴露小样本")
     return warnings
 
 
