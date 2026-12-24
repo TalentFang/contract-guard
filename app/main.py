@@ -464,8 +464,13 @@ def create_app() -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        if request.url.path.startswith("/api/v1/admin/"):
+        # 任务/报告/兑换/发码/鉴权等 API 响应均可能包含合同正文、报告内容、
+        # 解锁态或凭据，统一禁止浏览器与中间缓存；仅健康检查无敏感内容可豁免。
+        path = request.url.path
+        if path.startswith("/api/v1/") and path != "/api/v1/health":
             response.headers["Cache-Control"] = "no-store"
+            # 兼容仍读取 Pragma 的旧客户端/代理；HTTP/1.1 起以 no-store 为准。
+            response.headers.setdefault("Pragma", "no-cache")
         return response
 
     # 后注册为最外层：先按实际请求体拦截超限，再进入路由与其他中间件
