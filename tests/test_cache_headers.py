@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 ADMIN_HEADERS = {"X-Admin-Token": "test-admin"}
 
 
@@ -112,3 +114,92 @@ def test_no_store_keeps_cors_and_security_headers(client, rental_payload):
     )
     assert preflight.status_code == 200
     assert preflight.headers.get("access-control-allow-origin") == origin
+    assert preflight.headers.get("cache-control") == "no-store"
+    assert preflight.headers.get("pragma") == "no-cache"
+    assert preflight.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_unhandled_exception_500_headers_and_cors(settings_env):
+    """未处理异常返回 500 JSON，同时保留安全头/no-store/CORS，且异常仍向上抛出。"""
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    app = create_app()
+
+    @app.get("/api/v1/__test_boom")
+    async def _boom():
+        raise RuntimeError("test boom")
+
+    origin = "http://localhost:5173"
+    with TestClient(app, raise_server_exceptions=False) as client:
+        resp = client.get("/api/v1/__test_boom", headers={"Origin": origin})
+        assert resp.status_code == 500
+        assert resp.json() == {"detail": "服务器内部错误，请稍后重试"}
+        assert resp.headers.get("cache-control") == "no-store"
+        assert resp.headers.get("pragma") == "no-cache"
+        assert resp.headers.get("referrer-policy") == "no-referrer"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert resp.headers.get("access-control-allow-origin") == origin
+        assert "Origin" in (resp.headers.get("vary") or "")
+
+        # 浏览器扩展 Origin 与固定白名单同样放行
+        ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+        ext_resp = client.get(
+            "/api/v1/__test_boom", headers={"Origin": ext_origin}
+        )
+        assert ext_resp.status_code == 500
+        assert ext_resp.headers.get("access-control-allow-origin") == ext_origin
+
+        # 未在白名单中的 Origin 不下发 ACAO，但安全头/no-store 仍在
+        bad = client.get(
+            "/api/v1/__test_boom", headers={"Origin": "https://evil.example"}
+        )
+        assert bad.status_code == 500
+        assert bad.headers.get("access-control-allow-origin") is None
+        assert bad.headers.get("cache-control") == "no-store"
+        assert bad.headers.get("pragma") == "no-cache"
+
+    # 不吞异常：TestClient 默认模式下异常仍会抛出
+    with pytest.raises(RuntimeError, match="test boom"):
+        with TestClient(app) as raising_client:
+            raising_client.get("/api/v1/__test_boom")
+
+
+def test_admin_body_limit_413_headers_and_cors(client):
+    """管理端超限 413 绕过常规中间件链，仍需补齐安全头、Pragma 与 CORS。"""
+    origin = "http://localhost:5173"
+    body = b"{" + b" " * (16 * 1024 + 10) + b"}"
+    resp = client.post(
+        "/api/v1/admin/redeem-codes",
+        content=body,
+        headers={
+            **ADMIN_HEADERS,
+            "Content-Type": "application/json",
+            "Origin": origin,
+        },
+    )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "请求体过大"}
+    assert resp.headers.get("cache-control") == "no-store"
+    assert resp.headers.get("pragma") == "no-cache"
+    assert resp.headers.get("referrer-policy") == "no-referrer"
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert resp.headers.get("x-frame-options") == "DENY"
+    assert resp.headers.get("access-control-allow-origin") == origin
+    assert "Origin" in (resp.headers.get("vary") or "")
+
+    bad = client.post(
+        "/api/v1/admin/redeem-codes",
+        content=body,
+        headers={
+            **ADMIN_HEADERS,
+            "Content-Type": "application/json",
+            "Origin": "https://evil.example",
+        },
+    )
+    assert bad.status_code == 413
+    assert bad.headers.get("access-control-allow-origin") is None
+    assert bad.headers.get("cache-control") == "no-store"
+    assert bad.headers.get("pragma") == "no-cache"

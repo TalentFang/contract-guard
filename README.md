@@ -43,7 +43,7 @@ cp .env.example .env            # 可选；不配置也能用默认 SQLite + 规
 .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-- 健康检查：`curl http://127.0.0.1:8000/api/v1/health` → `{"ok":true}`
+- 健康检查：`curl http://127.0.0.1:8000/api/v1/health` → `{"ok":true}`；`/api/v1/*`（除 `/api/v1/health` 外）统一返回 `Cache-Control: no-store` + `Pragma: no-cache`，健康检查无敏感内容可豁免禁缓存（仍带安全响应头）。
 - 默认 `DATABASE_URL=sqlite+pysqlite:///./data/contract_guard.db`，`WORKER_INLINE=true`（API 进程内联处理任务，无需单独 worker）。
 - 需要独立 worker 时：设置 `WORKER_INLINE=false`，另开进程 `python -m app.worker`（`--once` 处理完当前排队任务后退出）。
 - 如需模型补充审查：在 `.env` 填 `LLM_API_KEY`（DeepSeek 默认 `LLM_BASE_URL=https://api.deepseek.com/v1`、`LLM_MODEL=deepseek-chat`；任意 OpenAI 兼容接口均可）。**没有 key 时自动使用规则-only 降级模式**，本地与测试无需外部依赖。
