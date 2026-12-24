@@ -64,6 +64,7 @@ from .services.analytics import (
 
 logger = logging.getLogger(__name__)
 
+_EXTENSION_ORIGIN_RE = re.compile(r"^(chrome-extension|moz-extension)://[A-Za-z0-9._-]+$")
 WX_CODE2SESSION_URL = "https://api.weixin.qq.com/sns/jscode2session"
 LEVEL_TITLES = {"high": "高风险", "medium": "中风险", "low": "低风险"}
 # 模拟支付模式下可直接使用的演示兑换码（真实兑换码仍由管理端生成）
@@ -373,6 +374,37 @@ def _start_cleanup_thread(stop: threading.Event, settings: Settings) -> None:
     threading.Thread(target=_loop, name="retention-cleanup", daemon=True).start()
 
 
+def _is_sensitive_api_path(path: str) -> bool:
+    """敏感 API 需要统一禁缓存；健康检查无敏感内容，明确豁免。"""
+    return path.startswith("/api/v1/") and path != "/api/v1/health"
+
+
+def _security_headers_for_path(path: str) -> dict[str, str]:
+    headers = {
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+    }
+    if _is_sensitive_api_path(path):
+        headers["Cache-Control"] = "no-store"
+        headers["Pragma"] = "no-cache"
+    return headers
+
+
+def _cors_headers_for_origin(origin: str | None, origins: list[str]) -> dict[str, str]:
+    """按与 CORSMiddleware 相同的白名单/扩展来源规则补 CORS 头。"""
+    if not origin or (origin not in origins and _EXTENSION_ORIGIN_RE.fullmatch(origin) is None):
+        return {}
+    return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+
+
+def _scope_header(scope, name: bytes):  # type: ignore[no-untyped-def]
+    for key, value in scope.get("headers") or []:
+        if key.lower() == name:
+            return value.decode("latin-1")
+    return None
+
+
 class _AdminBodyLimitMiddleware:
     """对管理端请求在进入路由前做实际请求体的流式受限读取（不信任 Content-Length）。
 
@@ -380,8 +412,9 @@ class _AdminBodyLimitMiddleware:
     且不调用下游应用，保证不会建批次或写入任何状态。
     """
 
-    def __init__(self, app):  # type: ignore[no-untyped-def]
+    def __init__(self, app, origins: list[str]):  # type: ignore[no-untyped-def]
         self.app = app
+        self.origins = origins
 
     async def __call__(self, scope, receive, send):  # type: ignore[no-untyped-def]
         if scope.get("type") != "http" or not str(scope.get("path", "")).startswith(
@@ -398,15 +431,16 @@ class _AdminBodyLimitMiddleware:
             chunk = message.get("body") or b""
             size += len(chunk)
             if size > ADMIN_MAX_BODY_BYTES:
+                headers = _security_headers_for_path(str(scope.get("path", "")))
+                headers.update(
+                    _cors_headers_for_origin(
+                        _scope_header(scope, b"origin"), self.origins
+                    )
+                )
                 response = JSONResponse(
                     status_code=413,
                     content={"detail": "请求体过大"},
-                    headers={
-                        "Cache-Control": "no-store",
-                        "Referrer-Policy": "no-referrer",
-                        "X-Content-Type-Options": "nosniff",
-                        "X-Frame-Options": "DENY",
-                    },
+                    headers=headers,
                 )
                 await response(scope, receive, send)
                 return
@@ -445,7 +479,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=origins,
         # 浏览器扩展页面的 Origin 是 chrome-extension://<id>，不在固定列表里，单独放行
-        allow_origin_regex=r"^(chrome-extension|moz-extension)://[A-Za-z0-9._-]+$",
+        allow_origin_regex=_EXTENSION_ORIGIN_RE.pattern,
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=[
@@ -457,6 +491,18 @@ def create_app() -> FastAPI:
         ],
     )
 
+    @app.exception_handler(Exception)
+    async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        # Starlette 的 ServerErrorMiddleware 调用本 handler 生成响应后仍会记录并重新抛出异常，
+        # 因此不吞异常；自定义 500 统一保留安全头、敏感 API no-store 与允许来源的 CORS。
+        headers = _security_headers_for_path(request.url.path)
+        headers.update(_cors_headers_for_origin(request.headers.get("origin"), origins))
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "服务器内部错误，请稍后重试"},
+            headers=headers,
+        )
+
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):
         response = await call_next(request)
@@ -464,12 +510,17 @@ def create_app() -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        if request.url.path.startswith("/api/v1/admin/"):
+        # 任务/报告/兑换/发码/鉴权等 API 响应均可能包含合同正文、报告内容、
+        # 解锁态或凭据，统一禁止浏览器与中间缓存；仅健康检查无敏感内容可豁免。
+        path = request.url.path
+        if _is_sensitive_api_path(path):
             response.headers["Cache-Control"] = "no-store"
+            # 兼容仍读取 Pragma 的旧客户端/代理；HTTP/1.1 起以 no-store 为准。
+            response.headers.setdefault("Pragma", "no-cache")
         return response
 
     # 后注册为最外层：先按实际请求体拦截超限，再进入路由与其他中间件
-    app.add_middleware(_AdminBodyLimitMiddleware)
+    app.add_middleware(_AdminBodyLimitMiddleware, origins=origins)
     _register_routes(app)
     from .analytics_routes import router as analytics_router
 

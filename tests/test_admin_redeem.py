@@ -70,13 +70,20 @@ def test_admin_auth_503_and_401_same_response(client, settings_env):
 
 
 def test_admin_body_limit_413(client):
+    origin = "http://localhost:5173"
     resp = client.post(
         "/api/v1/admin/redeem-codes",
         content=b"{" + b" " * (16 * 1024 + 10) + b"}",
-        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+        headers={
+            **ADMIN_HEADERS,
+            "Content-Type": "application/json",
+            "Origin": origin,
+        },
     )
     assert resp.status_code == 413
     assert resp.headers.get("cache-control") == "no-store"
+    assert resp.headers.get("pragma") == "no-cache"
+    assert resp.headers.get("access-control-allow-origin") == origin
 
 
 def _body_of_size(total: int) -> bytes:
@@ -109,11 +116,13 @@ def test_admin_body_limit_exact_boundary_16kb(client):
     assert too_big.status_code == 413
     assert too_big.json() == {"detail": "请求体过大"}
     assert too_big.headers.get("cache-control") == "no-store"
+    assert too_big.headers.get("pragma") == "no-cache"
     assert _batch_count() == before
 
 
 def test_admin_body_limit_chunked_without_content_length_413(client):
     # 无 Content-Length 的分块上传：实际超过 16KB 必须 413 且不创建批次
+    origin = "http://localhost:5173"
     before = _batch_count()
     chunks = [
         b'{"count":1,"note":"',
@@ -128,11 +137,17 @@ def test_admin_body_limit_chunked_without_content_length_413(client):
     resp = client.post(
         "/api/v1/admin/redeem-codes",
         content=gen(),
-        headers={**ADMIN_HEADERS, "Content-Type": "application/json"},
+        headers={
+            **ADMIN_HEADERS,
+            "Content-Type": "application/json",
+            "Origin": origin,
+        },
     )
     assert resp.status_code == 413
     assert resp.json() == {"detail": "请求体过大"}
     assert resp.headers.get("cache-control") == "no-store"
+    assert resp.headers.get("pragma") == "no-cache"
+    assert resp.headers.get("access-control-allow-origin") == origin
     assert resp.headers.get("x-content-type-options") == "nosniff"
     assert _batch_count() == before
 
